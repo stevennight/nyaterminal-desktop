@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -17,10 +19,25 @@ import (
 	"github.com/pkg/sftp"
 )
 
+const (
+	sftpMetadataTimeout  = 20 * time.Second
+	maxSymlinkStatProbes = 128
+	maxDirectoryEntries  = 20000
+)
+
+type pooledSFTPClient struct {
+	mu         sync.Mutex
+	sftpClient *sftp.Client
+	closer     io.Closer
+	generation uint64
+}
+
 type Service struct {
 	ssh       *sshclient.Manager
 	mu        sync.Mutex
+	closed    bool
 	grants    map[string]localGrant
+	clients   map[string]*pooledSFTPClient
 	transfers map[string]*transferJob
 	slots     chan struct{}
 	wg        sync.WaitGroup
@@ -28,15 +45,40 @@ type Service struct {
 
 func (s *Service) Close() {
 	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.Reset()
+}
+
+func (s *Service) Reset() {
+	s.mu.Lock()
 	jobs := make([]*transferJob, 0, len(s.transfers))
 	for _, job := range s.transfers {
 		jobs = append(jobs, job)
 	}
+	clients := s.clients
+	s.clients = make(map[string]*pooledSFTPClient)
 	s.mu.Unlock()
 	for _, job := range jobs {
 		_ = s.CancelTransfer(job.value.ID)
 	}
+	for _, pooled := range clients {
+		pooled.close()
+	}
 	s.wg.Wait()
+}
+
+func (s *Service) EvictConnection(connectionID string) {
+	if connectionID == "" {
+		return
+	}
+	s.mu.Lock()
+	pooled := s.clients[connectionID]
+	delete(s.clients, connectionID)
+	s.mu.Unlock()
+	if pooled != nil {
+		pooled.close()
+	}
 }
 
 type localGrant struct {
@@ -61,8 +103,11 @@ type Entry struct {
 
 func New(sshManager *sshclient.Manager) *Service {
 	return &Service{
-		ssh: sshManager, grants: make(map[string]localGrant),
-		transfers: make(map[string]*transferJob), slots: make(chan struct{}, 3),
+		ssh:       sshManager,
+		grants:    make(map[string]localGrant),
+		clients:   make(map[string]*pooledSFTPClient),
+		transfers: make(map[string]*transferJob),
+		slots:     make(chan struct{}, 3),
 	}
 }
 
@@ -112,10 +157,20 @@ func (s *Service) ListLocal(token, relativePath string) ([]Entry, error) {
 			return nil, err
 		}
 		itemRelative := filepath.ToSlash(filepath.Join(relativePath, item.Name()))
+		isDir := info.IsDir()
+		if !isDir && info.Mode()&os.ModeSymlink != 0 {
+			if targetInfo, statErr := os.Stat(filepath.Join(target, item.Name())); statErr == nil && targetInfo.IsDir() {
+				isDir = true
+			}
+		}
 		result = append(result, Entry{
 			Name: item.Name(), Path: itemRelative, Size: info.Size(),
-			Mode: info.Mode().String(), IsDir: info.IsDir(), ModTime: info.ModTime(),
+			Mode: info.Mode().String(), IsDir: isDir, ModTime: info.ModTime(),
 		})
+	}
+	sortEntries(result)
+	if len(result) > maxDirectoryEntries {
+		result = result[:maxDirectoryEntries]
 	}
 	return result, nil
 }
@@ -187,128 +242,138 @@ func (s *Service) DeleteLocal(token, relativePath string, directory bool) error 
 }
 
 func (s *Service) ListRemote(ctx context.Context, connectionID, remotePath string) ([]Entry, error) {
-	client, sftpClient, err := s.connect(ctx, connectionID)
-	if err != nil {
-		return nil, err
-	}
-	defer client.Close()
-	defer sftpClient.Close()
-	remotePath, err = cleanRemote(remotePath)
-	if err != nil {
-		return nil, err
-	}
-	items, err := sftpClient.ReadDir(remotePath)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]Entry, 0, len(items))
-	for _, item := range items {
-		result = append(result, Entry{
-			Name: item.Name(), Path: path.Join(remotePath, item.Name()),
-			Size: item.Size(), Mode: item.Mode().String(), IsDir: item.IsDir(),
-			ModTime: item.ModTime(),
-		})
-	}
-	return result, nil
+	opCtx, cancel := context.WithTimeout(ctx, sftpMetadataTimeout)
+	defer cancel()
+	var result []Entry
+	err := s.withClient(opCtx, connectionID, func(callCtx context.Context, sftpClient *sftp.Client) error {
+		resolvedPath, err := resolveRemoteInputPath(sftpClient, remotePath)
+		if err != nil {
+			return err
+		}
+		items, err := sftpClient.ReadDirContext(callCtx, resolvedPath)
+		if err != nil {
+			return err
+		}
+		entries := make([]Entry, 0, len(items))
+		symlinkProbes := 0
+		for _, item := range items {
+			entryPath := joinRemoteEntryPath(resolvedPath, item.Name())
+			isDir := item.IsDir()
+			if !isDir && item.Mode()&os.ModeSymlink != 0 && symlinkProbes < maxSymlinkStatProbes && callCtx.Err() == nil {
+				symlinkProbes++
+				if targetInfo, statErr := sftpClient.Stat(entryPath); statErr == nil && targetInfo.IsDir() {
+					isDir = true
+				}
+			}
+			entries = append(entries, Entry{
+				Name: item.Name(), Path: entryPath,
+				Size: item.Size(), Mode: item.Mode().String(), IsDir: isDir,
+				ModTime: item.ModTime(),
+			})
+		}
+		sortEntries(entries)
+		if len(entries) > maxDirectoryEntries {
+			entries = entries[:maxDirectoryEntries]
+		}
+		result = entries
+		return nil
+	})
+	return result, err
 }
 
 func (s *Service) RemoteWorkingDirectory(ctx context.Context, connectionID string) (string, error) {
-	client, sftpClient, err := s.connect(ctx, connectionID)
+	opCtx, cancel := context.WithTimeout(ctx, sftpMetadataTimeout)
+	defer cancel()
+	var workingDir string
+	err := s.withClient(opCtx, connectionID, func(_ context.Context, sftpClient *sftp.Client) error {
+		dir, err := remoteHomeDirectory(sftpClient)
+		if err != nil {
+			return err
+		}
+		workingDir = dir
+		return nil
+	})
 	if err != nil {
-		return "", err
+		return ".", err
 	}
-	defer client.Close()
-	defer sftpClient.Close()
-	if workingDirectory, err := sftpClient.Getwd(); err == nil {
-		if cleaned, cleanErr := cleanRemote(workingDirectory); cleanErr == nil && cleaned != "." {
-			return normalizeRemoteDisplayPath(cleaned), nil
-		}
-	}
-	if resolved, err := sftpClient.RealPath("."); err == nil {
-		if cleaned, cleanErr := cleanRemote(resolved); cleanErr == nil {
-			return normalizeRemoteDisplayPath(cleaned), nil
-		}
-	}
-	return ".", errors.New("remote working directory is unavailable")
+	return workingDir, nil
 }
 
 func (s *Service) CreateRemoteDirectory(
 	ctx context.Context, connectionID, remotePath string,
 ) error {
-	remotePath, err := cleanRemote(remotePath)
-	if err != nil {
-		return err
-	}
-	client, sftpClient, err := s.connect(ctx, connectionID)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	defer sftpClient.Close()
-	return sftpClient.Mkdir(remotePath)
+	opCtx, cancel := context.WithTimeout(ctx, sftpMetadataTimeout)
+	defer cancel()
+	return s.withClient(opCtx, connectionID, func(_ context.Context, sftpClient *sftp.Client) error {
+		cleaned, err := resolveRemoteInputPath(sftpClient, remotePath)
+		if err != nil {
+			return err
+		}
+		return sftpClient.Mkdir(cleaned)
+	})
 }
 
 func (s *Service) RenameRemote(
 	ctx context.Context, connectionID, oldPath, newPath string,
 ) error {
-	oldPath, err := cleanRemote(oldPath)
-	if err != nil {
-		return err
-	}
-	newPath, err = cleanRemote(newPath)
-	if err != nil {
-		return err
-	}
-	client, sftpClient, err := s.connect(ctx, connectionID)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	defer sftpClient.Close()
-	return sftpClient.Rename(oldPath, newPath)
+	opCtx, cancel := context.WithTimeout(ctx, sftpMetadataTimeout)
+	defer cancel()
+	return s.withClient(opCtx, connectionID, func(_ context.Context, sftpClient *sftp.Client) error {
+		cleanedOld, err := resolveRemoteInputPath(sftpClient, oldPath)
+		if err != nil {
+			return err
+		}
+		cleanedNew, err := resolveRemoteInputPath(sftpClient, newPath)
+		if err != nil {
+			return err
+		}
+		return sftpClient.Rename(cleanedOld, cleanedNew)
+	})
 }
 
 func (s *Service) DeleteRemote(
 	ctx context.Context, connectionID, remotePath string, directory bool,
 ) error {
-	remotePath, err := cleanRemote(remotePath)
-	if err != nil {
-		return err
-	}
-	if remotePath == "." || remotePath == "/" {
-		return errors.New("refusing to delete remote root")
-	}
-	client, sftpClient, err := s.connect(ctx, connectionID)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	defer sftpClient.Close()
-	if directory {
-		var entries []string
-		walker := sftpClient.Walk(remotePath)
-		for walker.Step() {
-			if walker.Err() != nil {
-				return walker.Err()
-			}
-			entries = append(entries, walker.Path())
+	return s.withClient(ctx, connectionID, func(callCtx context.Context, sftpClient *sftp.Client) error {
+		cleaned, err := resolveRemoteInputPath(sftpClient, remotePath)
+		if err != nil {
+			return err
 		}
-		for index := len(entries) - 1; index >= 0; index-- {
-			info, err := sftpClient.Lstat(entries[index])
-			if err != nil {
-				return err
-			}
-			if info.IsDir() {
-				if err := sftpClient.RemoveDirectory(entries[index]); err != nil {
+		if cleaned == "." || cleaned == "/" {
+			return errors.New("refusing to delete remote root")
+		}
+		if directory {
+			var entries []string
+			walker := sftpClient.Walk(cleaned)
+			for walker.Step() {
+				if err := callCtx.Err(); err != nil {
 					return err
 				}
-			} else if err := sftpClient.Remove(entries[index]); err != nil {
-				return err
+				if walker.Err() != nil {
+					return walker.Err()
+				}
+				entries = append(entries, walker.Path())
 			}
+			for index := len(entries) - 1; index >= 0; index-- {
+				if err := callCtx.Err(); err != nil {
+					return err
+				}
+				info, err := sftpClient.Lstat(entries[index])
+				if err != nil {
+					return err
+				}
+				if info.IsDir() {
+					if err := sftpClient.RemoveDirectory(entries[index]); err != nil {
+						return err
+					}
+				} else if err := sftpClient.Remove(entries[index]); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
-		return nil
-	}
-	return sftpClient.Remove(remotePath)
+		return sftpClient.Remove(cleaned)
+	})
 }
 
 func (s *Service) Upload(ctx context.Context, connectionID, localPath, remotePath string) error {
@@ -379,10 +444,16 @@ func (s *Service) Download(ctx context.Context, connectionID, remotePath, localP
 }
 
 func (s *Service) connect(ctx context.Context, connectionID string) (io.Closer, *sftp.Client, error) {
-	if borrowed := s.ssh.BorrowConnection(connectionID); borrowed != nil {
+	if s.ssh == nil {
+		return nil, nil, errors.New("SSH manager is unavailable")
+	}
+	if borrowed, release := s.ssh.BorrowConnectionLease(connectionID); borrowed != nil {
 		sftpClient, err := sftp.NewClient(borrowed, sftp.MaxPacket(1<<15))
 		if err == nil {
-			return nopCloser{}, sftpClient, nil
+			return funcCloser(release), sftpClient, nil
+		}
+		if release != nil {
+			release()
 		}
 	}
 	client, err := s.ssh.DialConnection(ctx, connectionID, nil)
@@ -397,9 +468,130 @@ func (s *Service) connect(ctx context.Context, connectionID string) (io.Closer, 
 	return client, sftpClient, nil
 }
 
-type nopCloser struct{}
+func (s *Service) withClient(
+	ctx context.Context,
+	connectionID string,
+	fn func(context.Context, *sftp.Client) error,
+) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		pooled, err := s.pooledEntry(connectionID)
+		if err != nil {
+			return err
+		}
+		client, gen, err := pooled.ensureConnected(ctx, s, connectionID)
+		if err != nil {
+			return err
+		}
+		err = fn(ctx, client)
+		if err == nil {
+			return nil
+		}
+		if attempt == 0 && ctx.Err() == nil && isRetryableSFTPError(err) {
+			pooled.invalidate(gen)
+			continue
+		}
+		return err
+	}
+	return errors.New("SFTP connection lost")
+}
 
-func (nopCloser) Close() error { return nil }
+func (s *Service) pooledEntry(connectionID string) (*pooledSFTPClient, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errors.New("SFTP service is closed")
+	}
+	pooled := s.clients[connectionID]
+	if pooled == nil {
+		pooled = &pooledSFTPClient{}
+		s.clients[connectionID] = pooled
+	}
+	return pooled, nil
+}
+
+func (p *pooledSFTPClient) ensureConnected(
+	ctx context.Context,
+	service *Service,
+	connectionID string,
+) (*sftp.Client, uint64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sftpClient != nil {
+		return p.sftpClient, p.generation, nil
+	}
+	closer, client, err := service.connect(ctx, connectionID)
+	if err != nil {
+		return nil, 0, err
+	}
+	p.sftpClient = client
+	p.closer = closer
+	p.generation++
+	return p.sftpClient, p.generation, nil
+}
+
+func (p *pooledSFTPClient) invalidate(generation uint64) {
+	var client *sftp.Client
+	var closer io.Closer
+	p.mu.Lock()
+	if p.generation == generation && p.sftpClient != nil {
+		client = p.sftpClient
+		closer = p.closer
+		p.sftpClient = nil
+		p.closer = nil
+		p.generation++
+	}
+	p.mu.Unlock()
+	if client != nil {
+		_ = client.Close()
+	}
+	if closer != nil {
+		_ = closer.Close()
+	}
+}
+
+func (p *pooledSFTPClient) close() {
+	var client *sftp.Client
+	var closer io.Closer
+	p.mu.Lock()
+	client = p.sftpClient
+	closer = p.closer
+	p.sftpClient = nil
+	p.closer = nil
+	p.generation++
+	p.mu.Unlock()
+	if client != nil {
+		_ = client.Close()
+	}
+	if closer != nil {
+		_ = closer.Close()
+	}
+}
+
+func isRetryableSFTPError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
+		errors.Is(err, sftp.ErrSSHFxNoConnection) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection lost") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "use of closed network connection") ||
+		strings.Contains(msg, "eof")
+}
+
+type funcCloser func()
+
+func (f funcCloser) Close() error {
+	if f != nil {
+		f()
+	}
+	return nil
+}
 
 func (s *Service) resolveGrantedPath(token, relativePath string) (string, error) {
 	s.mu.Lock()
@@ -454,6 +646,77 @@ func cleanRemote(value string) (string, error) {
 		return "", errors.New("remote path traversal is not allowed")
 	}
 	return cleaned, nil
+}
+
+func remoteHomeDirectory(sftpClient *sftp.Client) (string, error) {
+	if workingDirectory, err := sftpClient.Getwd(); err == nil {
+		if cleaned, cleanErr := cleanRemote(workingDirectory); cleanErr == nil && cleaned != "." {
+			return normalizeRemoteDisplayPath(cleaned), nil
+		}
+	}
+	if resolved, err := sftpClient.RealPath("."); err == nil {
+		if cleaned, cleanErr := cleanRemote(resolved); cleanErr == nil {
+			return normalizeRemoteDisplayPath(cleaned), nil
+		}
+	}
+	return ".", errors.New("remote working directory is unavailable")
+}
+
+func resolveRemoteInputPath(sftpClient *sftp.Client, value string) (string, error) {
+	if strings.ContainsRune(value, '\x00') {
+		return "", errors.New("invalid remote path")
+	}
+	trimmed := strings.TrimSpace(strings.ReplaceAll(value, "\\", "/"))
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		home, err := remoteHomeDirectory(sftpClient)
+		if err != nil {
+			if trimmed == "~" {
+				return ".", nil
+			}
+			trimmed = strings.TrimPrefix(trimmed, "~/")
+		} else if trimmed == "~" {
+			trimmed = home
+		} else {
+			trimmed = joinRemoteEntryPath(home, strings.TrimPrefix(trimmed, "~/"))
+		}
+	}
+	if isWindowsRemoteDrivePath(trimmed) && !strings.HasPrefix(trimmed, "/") {
+		// Windows OpenSSH SFTP servers accept "/C:/..." or "C:/..."; keep display consistent.
+		cleaned, err := cleanRemote("/" + trimmed)
+		if err != nil {
+			return "", err
+		}
+		return normalizeRemoteDisplayPath(cleaned), nil
+	}
+	return cleanRemote(trimmed)
+}
+
+func joinRemoteEntryPath(dir, name string) string {
+	if isWindowsRemoteDrivePath(dir) {
+		trimmedDir := strings.TrimRight(dir, "/")
+		return trimmedDir + "/" + name
+	}
+	return path.Join(dir, name)
+}
+
+func isWindowsRemoteDrivePath(value string) bool {
+	return len(value) >= 2 && value[1] == ':' &&
+		((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z')) &&
+		(len(value) == 2 || value[2] == '/')
+}
+
+func sortEntries(entries []Entry) {
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir != entries[j].IsDir {
+			return entries[i].IsDir
+		}
+		leftLower := strings.ToLower(entries[i].Name)
+		rightLower := strings.ToLower(entries[j].Name)
+		if leftLower != rightLower {
+			return leftLower < rightLower
+		}
+		return entries[i].Name < entries[j].Name
+	})
 }
 
 func normalizeRemoteDisplayPath(value string) string {

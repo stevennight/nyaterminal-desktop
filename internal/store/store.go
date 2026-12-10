@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,7 +31,10 @@ const (
 )
 
 type Store struct {
-	vault *vault.Vault
+	vault         *vault.Vault
+	ruleMu        sync.Mutex
+	cachedRuleKey string
+	cachedRules   []*regexp.Regexp
 }
 
 type HostTrust struct {
@@ -351,17 +355,42 @@ func (s *Store) AddCommand(ctx context.Context, connectionID, command string, pr
 	if err != nil {
 		return err
 	}
-	for _, rule := range settings.SensitiveCommandRules {
-		matcher, err := regexp.Compile(rule)
-		if err == nil && matcher.MatchString(command) {
+	for _, matcher := range s.compiledSensitiveRules(settings.SensitiveCommandRules) {
+		if matcher.MatchString(command) {
 			return nil
 		}
 	}
 	now := time.Now().UTC()
-	if err := s.upsertCommandHistory(ctx, commandHistoryID(connectionID, command), connectionID, command, now); err != nil {
+	scoped, err := s.prepareCommandHistory(ctx, commandHistoryID(connectionID, command), connectionID, command, now)
+	if err != nil {
 		return err
 	}
-	return s.upsertCommandHistory(ctx, commandHistoryID("", command), "", command, now)
+	global, err := s.prepareCommandHistory(ctx, commandHistoryID("", command), "", command, now)
+	if err != nil {
+		return err
+	}
+	return s.vault.PutBatch(ctx, []vault.BatchItem{
+		{RecordType: TypeHistory, ID: scoped.ID, Value: scoped},
+		{RecordType: TypeHistory, ID: global.ID, Value: global},
+	})
+}
+
+func (s *Store) compiledSensitiveRules(rules []string) []*regexp.Regexp {
+	key := strings.Join(rules, "\x00")
+	s.ruleMu.Lock()
+	defer s.ruleMu.Unlock()
+	if key == s.cachedRuleKey && (len(rules) == 0 || s.cachedRules != nil) {
+		return s.cachedRules
+	}
+	compiled := make([]*regexp.Regexp, 0, len(rules))
+	for _, rule := range rules {
+		if matcher, err := regexp.Compile(rule); err == nil {
+			compiled = append(compiled, matcher)
+		}
+	}
+	s.cachedRuleKey = key
+	s.cachedRules = compiled
+	return compiled
 }
 
 func (s *Store) ListCommandHistory(ctx context.Context) ([]model.CommandHistory, error) {
@@ -456,13 +485,13 @@ func (s *Store) SuggestCommands(ctx context.Context, connectionID, prefix string
 	return result, nil
 }
 
-func (s *Store) upsertCommandHistory(
+func (s *Store) prepareCommandHistory(
 	ctx context.Context, id, connectionID, command string, now time.Time,
-) error {
+) (model.CommandHistory, error) {
 	var history model.CommandHistory
 	err := s.vault.Get(ctx, TypeHistory, id, &history)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return model.CommandHistory{}, err
 	}
 	if history.ID == "" {
 		history = model.CommandHistory{
@@ -471,7 +500,7 @@ func (s *Store) upsertCommandHistory(
 	}
 	history.UseCount++
 	history.LastUsedAt = now
-	return s.vault.Put(ctx, TypeHistory, id, history)
+	return history, nil
 }
 
 func commandHistoryID(connectionID, command string) string {

@@ -1,8 +1,38 @@
+function splitRemotePrefix(normalized: string): {
+  prefix: '' | '/' | '~' | string
+  rooted: boolean
+  rest: string
+} {
+  if (normalized === '~' || normalized.startsWith('~/')) {
+    return { prefix: '~', rooted: true, rest: normalized.slice(1) }
+  }
+  const drive = normalized.match(/^([a-zA-Z]:)(\/.*)?$/)
+  if (drive) {
+    return { prefix: drive[1], rooted: true, rest: drive[2] ?? '' }
+  }
+  if (normalized.startsWith('/')) {
+    return { prefix: '/', rooted: true, rest: normalized.slice(1) }
+  }
+  return { prefix: '', rooted: false, rest: normalized }
+}
+
+function buildRemotePath(prefix: string, segments: string[]) {
+  const body = segments.join('/')
+  if (prefix === '/') return body ? `/${body}` : '/'
+  if (prefix === '~') return body ? `~/${body}` : '~'
+  if (prefix) return body ? `${prefix}/${body}` : `${prefix}/`
+  return body || '.'
+}
+
+export function isRootedRemotePath(value: string) {
+  return splitRemotePrefix(value.trim().replace(/\\/g, '/')).rooted
+}
+
 function normalizeRemotePath(value: string) {
   const normalized = value.replace(/\\/g, '/')
-  const absolute = normalized.startsWith('/')
+  const { prefix, rest } = splitRemotePrefix(normalized)
   const segments: string[] = []
-  for (const part of normalized.split('/')) {
+  for (const part of rest.split('/')) {
     if (!part || part === '.') continue
     if (part === '..') {
       if (segments.length > 0) segments.pop()
@@ -10,17 +40,33 @@ function normalizeRemotePath(value: string) {
     }
     segments.push(part)
   }
-  const body = segments.join('/')
-  if (absolute) return body ? `/${body}` : '/'
-  return body || '.'
+  return buildRemotePath(prefix, segments)
 }
 
 export function resolveRemotePath(base: string, value: string) {
   const trimmed = value.trim()
   if (!trimmed) return normalizeRemotePath(base)
-  if (trimmed.startsWith('/')) return normalizeRemotePath(trimmed)
-  const prefix = base.replace(/\/+$/, '')
+  if (isRootedRemotePath(trimmed)) return normalizeRemotePath(trimmed)
+  const normalizedBase = normalizeRemotePath(base)
+  if (normalizedBase === '.') return normalizeRemotePath(trimmed)
+  const prefix = normalizedBase.replace(/\/+$/, '')
   return normalizeRemotePath(`${prefix || '.'}/${trimmed}`)
+}
+
+export function resolveRemotePathInput(base: string, draft: string) {
+  const trimmed = draft.trim()
+  if (!trimmed) return normalizeRemotePath(base)
+  if (isRootedRemotePath(trimmed)) return normalizeRemotePath(trimmed)
+  const normalizedBase = normalizeRemotePath(base)
+  const normalizedDraft = normalizeRemotePath(trimmed)
+  if (
+    normalizedBase !== '.' &&
+    !isRootedRemotePath(normalizedBase) &&
+    (normalizedDraft === normalizedBase || normalizedDraft.startsWith(`${normalizedBase}/`))
+  ) {
+    return normalizedDraft
+  }
+  return resolveRemotePath(base, trimmed)
 }
 
 export function joinRemotePath(parent: string, name: string) {
@@ -29,12 +75,13 @@ export function joinRemotePath(parent: string, name: string) {
 
 export function parentRemotePath(value: string) {
   const normalized = normalizeRemotePath(value)
-  if (normalized === '/' || normalized === '.') return normalized
-  const body = normalized.replace(/\/+$/, '')
-  const index = body.lastIndexOf('/')
-  if (index < 0) return '.'
-  if (index === 0) return '/'
-  return body.slice(0, index)
+  const { prefix, rest } = splitRemotePrefix(normalized)
+  const segments = rest.split('/').filter(part => part && part !== '.')
+  if (segments.length === 0) {
+    return buildRemotePath(prefix, [])
+  }
+  segments.pop()
+  return buildRemotePath(prefix, segments)
 }
 
 export function normalizeLocalPath(value: string) {

@@ -17,7 +17,10 @@ const (
 	SubpacketMaxSize = 8192
 	SubpacketPerAck  = 200
 	maxHeaderCount   = int64(1<<32 - 1)
+	cancelSeqCount   = 5
 )
+
+var ErrRemoteAborted = errors.New("远端已中止 ZMODEM 传输")
 
 type Mode string
 
@@ -246,10 +249,20 @@ func decodeHeader(encoding Encoding, data []byte) (Header, error) {
 type headerReader struct {
 	state         int
 	zpadState     int
+	canCount      int
 	buf           []byte
 	encoding      Encoding
 	expectedLen   int
 	escapePending bool
+}
+
+func (r *headerReader) observeCan(b byte) bool {
+	if b == ZDLE {
+		r.canCount++
+		return r.canCount >= cancelSeqCount
+	}
+	r.canCount = 0
+	return false
 }
 
 func (r *headerReader) read(input []byte, startOffset int) (Header, int, bool, error) {
@@ -259,12 +272,24 @@ func (r *headerReader) read(input []byte, startOffset int) (Header, int, bool, e
 		case 0:
 			b := input[consumed]
 			consumed++
+			if r.observeCan(b) {
+				r.reset()
+				return Header{}, consumed, false, ErrRemoteAborted
+			}
 			if r.advanceZpadState(b) {
 				r.state = 1
 			}
 		case 1:
 			b := input[consumed]
 			consumed++
+			if r.observeCan(b) {
+				r.reset()
+				return Header{}, consumed, false, ErrRemoteAborted
+			}
+			if b == ZDLE {
+				r.state = 0
+				continue
+			}
 			switch Encoding(b) {
 			case EncodingZBIN, EncodingZHEX, EncodingZBIN32:
 				r.encoding = Encoding(b)
@@ -280,6 +305,10 @@ func (r *headerReader) read(input []byte, startOffset int) (Header, int, bool, e
 			for len(r.buf) < r.expectedLen && consumed < len(input) {
 				b := input[consumed]
 				consumed++
+				if r.observeCan(b) {
+					r.reset()
+					return Header{}, consumed, false, ErrRemoteAborted
+				}
 				if r.escapePending {
 					r.escapePending = false
 					r.buf = append(r.buf, unzdle(b))
@@ -302,6 +331,7 @@ func (r *headerReader) read(input []byte, startOffset int) (Header, int, bool, e
 func (r *headerReader) reset() {
 	r.state = 0
 	r.zpadState = 0
+	r.canCount = 0
 	r.buf = nil
 	r.encoding = 0
 	r.expectedLen = 0
@@ -394,6 +424,7 @@ type SenderEvent string
 
 const (
 	SenderFileComplete    SenderEvent = "FileComplete"
+	SenderFileSkipped     SenderEvent = "FileSkipped"
 	SenderSessionComplete SenderEvent = "SessionComplete"
 )
 
@@ -427,7 +458,7 @@ type Sender struct {
 	maxSubpacketsPerAck int
 	outgoing            byteBuffer
 	headerReader        headerReader
-	pendingEvent        SenderEvent
+	events              []SenderEvent
 	finishRequested     bool
 }
 
@@ -529,7 +560,7 @@ func (s *Sender) FeedFile(data []byte) error {
 func (s *Sender) FeedIncoming(input []byte) (int, error) {
 	consumed := 0
 	for {
-		if s.hasOutgoing() || s.state == sendDone || s.pendingRequest != nil {
+		if s.hasOutgoing() || s.state == sendDone || s.pendingRequest != nil || len(s.events) > 0 {
 			break
 		}
 		before := consumed
@@ -558,9 +589,17 @@ func (s *Sender) DrainOutgoing() []byte {
 }
 
 func (s *Sender) PollEvent() SenderEvent {
-	event := s.pendingEvent
-	s.pendingEvent = ""
+	if len(s.events) == 0 {
+		return ""
+	}
+	event := s.events[0]
+	copy(s.events, s.events[1:])
+	s.events = s.events[:len(s.events)-1]
 	return event
+}
+
+func (s *Sender) pushEvent(event SenderEvent) {
+	s.events = append(s.events, event)
 }
 
 func (s *Sender) hasOutgoing() bool {
@@ -631,8 +670,14 @@ func (s *Sender) handleHeader(header Header) error {
 		return s.onZrinit(header)
 	case FrameZRPOS, FrameZACK:
 		return s.onZrpos(int64(header.Count()))
+	case FrameZSKIP:
+		s.onZskip()
+	case FrameZNAK:
+		return s.onZnak()
 	case FrameZFIN:
 		s.onZfin()
+	case FrameZABORT, FrameZFERR, FrameZCAN:
+		return ErrRemoteAborted
 	default:
 		if s.state == sendWaitReceiverInit {
 			s.queueZrqinit()
@@ -663,7 +708,7 @@ func (s *Sender) onZrinit(header Header) error {
 			}
 		}
 	case sendWaitFileDone:
-		s.pendingEvent = SenderFileComplete
+		s.pushEvent(SenderFileComplete)
 		s.hasFile = false
 		if s.finishRequested {
 			s.queueZfin()
@@ -674,7 +719,7 @@ func (s *Sender) onZrinit(header Header) error {
 	case sendWaitFinish:
 		s.queueOo()
 		s.state = sendDone
-		s.pendingEvent = SenderSessionComplete
+		s.pushEvent(SenderSessionComplete)
 	}
 	return nil
 }
@@ -702,12 +747,47 @@ func (s *Sender) onZrpos(offset int64) error {
 	return nil
 }
 
-func (s *Sender) onZfin() {
-	if s.state == sendWaitFinish {
-		s.queueOo()
-		s.state = sendDone
-		s.pendingEvent = SenderSessionComplete
+func (s *Sender) onZskip() {
+	switch s.state {
+	case sendWaitFilePos, sendNeedFileData, sendWaitFileAck, sendWaitFileDone:
+		s.pushEvent(SenderFileSkipped)
+		s.hasFile = false
+		s.pendingRequest = nil
+		s.frameRemaining = 0
+		s.frameNeedsHeader = false
+		if s.finishRequested {
+			s.queueZfin()
+			s.state = sendWaitFinish
+		} else {
+			s.state = sendReadyForFile
+		}
 	}
+}
+
+func (s *Sender) onZnak() error {
+	switch s.state {
+	case sendWaitReceiverInit:
+		s.queueZrqinit()
+	case sendWaitFilePos:
+		if s.hasFile {
+			return s.queueZfile()
+		}
+	case sendWaitFileDone:
+		return s.queueZeof(s.fileSize)
+	case sendWaitFinish:
+		s.queueZfin()
+	}
+	return nil
+}
+
+func (s *Sender) onZfin() {
+	s.hasFile = false
+	s.pendingRequest = nil
+	s.frameRemaining = 0
+	s.frameNeedsHeader = false
+	s.queueOo()
+	s.state = sendDone
+	s.pushEvent(SenderSessionComplete)
 }
 
 type ReceiverEvent string
@@ -741,6 +821,7 @@ type Receiver struct {
 	subpacketState         int
 	subpacketType          SubpacketType
 	subpacketEscapePending bool
+	subpacketCanCount      int
 	crcEscapePending       bool
 	crcBytesRead           int
 	crcBuf                 []byte
@@ -920,12 +1001,20 @@ func (r *Receiver) handleHeader(header Header) error {
 			r.state = recvFileBegin
 			r.pushEvent(ReceiverFileComplete)
 		}
+	case FrameZNAK:
+		if r.state == recvSessionBegin {
+			r.queueZrinit()
+		} else if r.state == recvFileBegin || r.state == recvFileWaitingSubpacket {
+			return r.queueZrpos(r.count)
+		}
 	case FrameZFIN:
-		if r.state == recvFileWaitingSubpacket || r.state == recvFileBegin {
+		if r.state == recvSessionBegin || r.state == recvFileWaitingSubpacket || r.state == recvFileBegin {
 			r.queueZfin()
 			r.state = recvSessionEnd
 			r.pushEvent(ReceiverSessionComplete)
 		}
+	case FrameZABORT, FrameZFERR, FrameZCAN:
+		return ErrRemoteAborted
 	}
 	return nil
 }
@@ -933,9 +1022,19 @@ func (r *Receiver) handleHeader(header Header) error {
 func (r *Receiver) resetCrc() {
 	r.crc16 = newCRC16()
 	r.crc32 = newCRC32()
+	r.subpacketCanCount = 0
 	r.crcEscapePending = false
 	r.crcBytesRead = 0
 	r.crcBuf = nil
+}
+
+func (r *Receiver) observeSubpacketCan(b byte) bool {
+	if b == ZDLE {
+		r.subpacketCanCount++
+		return r.subpacketCanCount >= cancelSeqCount
+	}
+	r.subpacketCanCount = 0
+	return false
 }
 
 func (r *Receiver) updateCrc(b byte) {
@@ -952,6 +1051,9 @@ func (r *Receiver) processSubpacket(input []byte, startOffset int) (int, bool, e
 		b := input[consumed]
 		switch r.subpacketState {
 		case 1:
+			if r.observeSubpacketCan(b) {
+				return consumed + 1, false, ErrRemoteAborted
+			}
 			if r.subpacketEscapePending {
 				r.subpacketEscapePending = false
 				if packetType, ok := subpacketTypeFromByte(b); ok {
@@ -983,6 +1085,9 @@ func (r *Receiver) processSubpacket(input []byte, startOffset int) (int, bool, e
 			}
 			for consumed < len(input) && r.crcBytesRead < crcLen {
 				current := input[consumed]
+				if r.observeSubpacketCan(current) {
+					return consumed + 1, false, ErrRemoteAborted
+				}
 				if r.crcEscapePending {
 					r.crcEscapePending = false
 					r.crcBuf = append(r.crcBuf, unzdle(current))
@@ -1133,16 +1238,8 @@ func unzdle(value byte) byte {
 		return 0x7f
 	case 0x6d:
 		return 0xff
-	case 0xcd:
-		return 0x8d
-	case 0xd0:
-		return 0x90
-	case 0xd1:
-		return 0x91
-	case 0xd3:
-		return 0x93
 	default:
-		if value >= 0x40 && value <= 0x5f {
+		if value&0x60 == 0x40 {
 			return value ^ 0x40
 		}
 		return value

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,6 +67,7 @@ func TestSFTPTransferQueueUploadsAndResumesDownload(t *testing.T) {
 	}
 	defer manager.Close()
 	service := New(manager)
+	defer service.Close()
 
 	workingDirectory, err := service.RemoteWorkingDirectory(ctx, connection.ID)
 	if err != nil {
@@ -115,6 +117,97 @@ func TestSFTPTransferQueueUploadsAndResumesDownload(t *testing.T) {
 	}
 }
 
+func TestSFTPListRemotePoolsConnectionSortsResolvesTildeAndSymlinkDirs(t *testing.T) {
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "zeta-dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(remoteRoot, "alpha-dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteRoot, "b.txt"), []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteRoot, "A.txt"), []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hasSymlink := os.Symlink(filepath.Join(remoteRoot, "alpha-dir"), filepath.Join(remoteRoot, "linked-dir")) == nil
+
+	var acceptedConnections atomic.Int32
+	address, signer, closeServer := startCountingSFTPServer(t, remoteRoot, &acceptedConnections)
+	defer closeServer()
+	host, rawPort, _ := net.SplitHostPort(address)
+	port, _ := strconv.Atoi(rawPort)
+
+	v, err := vault.Open(filepath.Join(t.TempDir(), "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	ctx := context.Background()
+	if err := v.Initialize(ctx, "master password with enough entropy"); err != nil {
+		t.Fatal(err)
+	}
+	dataStore := store.New(v)
+	credential, err := dataStore.PutCredential(ctx, model.Credential{
+		Name: "password", Type: "password", Password: "secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection, err := dataStore.PutConnection(ctx, model.Connection{
+		Name: "sftp-pool", Host: host, Port: port, Username: "user",
+		CredentialID: credential.ID, Authentication: "password",
+		Encoding: "utf-8", ConnectTimeoutSec: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dataStore.PutHostTrust(ctx, store.HostTrust{
+		HostPort:    net.JoinHostPort(host, rawPort),
+		Algorithm:   signer.PublicKey().Type(),
+		Fingerprint: ssh.FingerprintSHA256(signer.PublicKey()),
+		PublicKey:   signer.PublicKey().Marshal(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := sshclient.NewManager(dataStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	service := New(manager)
+	defer service.Close()
+
+	var items []Entry
+	for round := 0; round < 5; round++ {
+		items, err = service.ListRemote(ctx, connection.ID, "~")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := acceptedConnections.Load(); got != 1 {
+		t.Fatalf("expected pooled SFTP client to dial 1 connection across 5 rounds, got %d", got)
+	}
+
+	// Verify directories come first, sorted case-insensitively, and symlinked directory is marked IsDir.
+	if len(items) < 4 {
+		t.Fatalf("unexpected entry count: %#v", items)
+	}
+	if !items[0].IsDir || items[0].Name != "alpha-dir" {
+		t.Fatalf("unexpected first item: %#v", items[0])
+	}
+	if hasSymlink {
+		if !items[1].IsDir || items[1].Name != "linked-dir" {
+			t.Fatalf("expected symlinked directory to be marked IsDir=true, got %#v", items[1])
+		}
+	}
+	fileTail := items[len(items)-2:]
+	if fileTail[0].Name != "A.txt" || fileTail[1].Name != "b.txt" {
+		t.Fatalf("expected files sorted case-insensitively at tail, got %#v", fileTail)
+	}
+}
+
 func waitTransfer(t *testing.T, service *Service, id string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -136,6 +229,10 @@ func waitTransfer(t *testing.T, service *Service, id string) {
 }
 
 func startSFTPServer(t *testing.T, root string) (string, ssh.Signer, func()) {
+	return startCountingSFTPServer(t, root, nil)
+}
+
+func startCountingSFTPServer(t *testing.T, root string, accepted *atomic.Int32) (string, ssh.Signer, func()) {
 	t.Helper()
 	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -165,6 +262,9 @@ func startSFTPServer(t *testing.T, root string) (string, ssh.Signer, func()) {
 			raw, err := listener.Accept()
 			if err != nil {
 				return
+			}
+			if accepted != nil {
+				accepted.Add(1)
 			}
 			go serveSFTPConnection(raw, config, root)
 		}

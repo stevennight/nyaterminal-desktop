@@ -6,11 +6,15 @@ import (
 	"io"
 	"os"
 	"path"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+const maxTransferHistory = 200
 
 type Transfer struct {
 	ID           string    `json:"id"`
@@ -49,7 +53,7 @@ func (s *Service) StartUpload(
 	if err != nil {
 		return Transfer{}, err
 	}
-	remotePath, err = cleanRemote(remotePath)
+	remotePath, err = cleanRemoteTransferPath(remotePath)
 	if err != nil {
 		return Transfer{}, err
 	}
@@ -60,13 +64,13 @@ func (s *Service) StartUpload(
 	return s.startTransfer(transferSpec{
 		connectionID: connectionID, direction: "upload",
 		localPath: localPath, remotePath: remotePath, overwrite: overwrite,
-	}, path.Base(remotePath), info.Size()), nil
+	}, path.Base(remotePath), info.Size())
 }
 
 func (s *Service) StartDownload(
 	connectionID, remotePath, localPath string, overwrite bool,
 ) (Transfer, error) {
-	remotePath, err := cleanRemote(remotePath)
+	remotePath, err := cleanRemoteTransferPath(remotePath)
 	if err != nil {
 		return Transfer{}, err
 	}
@@ -77,7 +81,33 @@ func (s *Service) StartDownload(
 	return s.startTransfer(transferSpec{
 		connectionID: connectionID, direction: "download",
 		localPath: localPath, remotePath: remotePath, overwrite: overwrite,
-	}, path.Base(remotePath), 0), nil
+	}, path.Base(remotePath), 0)
+}
+
+func cleanRemoteTransferPath(value string) (string, error) {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(value, "\\", "/"))
+	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") {
+		if strings.ContainsRune(trimmed, '\x00') {
+			return "", errors.New("invalid remote path")
+		}
+		suffix := strings.TrimPrefix(trimmed, "~/")
+		if trimmed == "~" || suffix == "" {
+			return "~", nil
+		}
+		cleaned, err := cleanRemote(suffix)
+		if err != nil {
+			return "", err
+		}
+		return "~/" + cleaned, nil
+	}
+	if isWindowsRemoteDrivePath(trimmed) && !strings.HasPrefix(trimmed, "/") {
+		cleaned, err := cleanRemote("/" + trimmed)
+		if err != nil {
+			return "", err
+		}
+		return normalizeRemoteDisplayPath(cleaned), nil
+	}
+	return cleanRemote(trimmed)
 }
 
 func (s *Service) StartUploadGranted(
@@ -100,7 +130,7 @@ func (s *Service) StartDownloadGranted(
 	return s.StartDownload(connectionID, remotePath, localPath, overwrite)
 }
 
-func (s *Service) startTransfer(spec transferSpec, name string, total int64) Transfer {
+func (s *Service) startTransfer(spec transferSpec, name string, total int64) (Transfer, error) {
 	now := time.Now().UTC()
 	job := &transferJob{
 		spec: spec,
@@ -111,10 +141,64 @@ func (s *Service) startTransfer(spec transferSpec, name string, total int64) Tra
 		},
 	}
 	s.mu.Lock()
+	if s.hasConflictingActiveTransferLocked(spec) {
+		s.mu.Unlock()
+		return Transfer{}, errors.New("相同目标文件的传输任务正在进行中")
+	}
 	s.transfers[job.value.ID] = job
+	s.pruneFinishedTransfersLocked()
 	s.mu.Unlock()
 	s.launchTransfer(job)
-	return job.snapshot()
+	return job.snapshot(), nil
+}
+
+func (s *Service) hasConflictingActiveTransferLocked(spec transferSpec) bool {
+	for _, existing := range s.transfers {
+		snap := existing.snapshot()
+		if snap.Status != "queued" && snap.Status != "running" {
+			continue
+		}
+		if spec.direction == "upload" && existing.spec.direction == "upload" &&
+			existing.spec.connectionID == spec.connectionID &&
+			existing.spec.remotePath == spec.remotePath {
+			return true
+		}
+		if spec.direction == "download" && existing.spec.direction == "download" &&
+			existing.spec.localPath == spec.localPath {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) pruneFinishedTransfers() {
+	s.mu.Lock()
+	s.pruneFinishedTransfersLocked()
+	s.mu.Unlock()
+}
+
+func (s *Service) pruneFinishedTransfersLocked() {
+	type terminalEntry struct {
+		id        string
+		updatedAt time.Time
+	}
+	var finished []terminalEntry
+	for id, job := range s.transfers {
+		snap := job.snapshot()
+		switch snap.Status {
+		case "completed", "failed", "cancelled":
+			finished = append(finished, terminalEntry{id: id, updatedAt: snap.UpdatedAt})
+		}
+	}
+	if len(finished) <= maxTransferHistory {
+		return
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		return finished[i].updatedAt.Before(finished[j].updatedAt)
+	})
+	for _, item := range finished[:len(finished)-maxTransferHistory] {
+		delete(s.transfers, item.id)
+	}
 }
 
 func (s *Service) launchTransfer(job *transferJob) {
@@ -165,15 +249,22 @@ func (s *Service) ResumeTransfer(id string) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if s.hasConflictingActiveTransferLocked(job.spec) {
+		s.mu.Unlock()
+		return errors.New("相同目标文件的传输任务正在进行中")
+	}
 	job.mu.Lock()
 	if job.value.Status != "paused" && job.value.Status != "failed" {
 		job.mu.Unlock()
+		s.mu.Unlock()
 		return errors.New("transfer cannot be resumed")
 	}
 	job.value.Status = "queued"
 	job.value.Error = ""
 	job.value.UpdatedAt = time.Now().UTC()
 	job.mu.Unlock()
+	s.mu.Unlock()
 	s.launchTransfer(job)
 	return nil
 }
@@ -244,9 +335,13 @@ func (s *Service) runTransfer(job *transferJob) {
 		job.value.BytesDone = job.value.TotalBytes
 	}
 	job.value.UpdatedAt = time.Now().UTC()
+	isFinished := job.value.Status == "completed" || job.value.Status == "failed" || job.value.Status == "cancelled"
 	job.mu.Unlock()
 	if cancelled {
 		s.cleanupTransfer(job.spec)
+	}
+	if isFinished {
+		s.pruneFinishedTransfers()
 	}
 }
 
@@ -263,7 +358,11 @@ func (s *Service) cleanupTransfer(spec transferSpec) {
 	}
 	defer client.Close()
 	defer remote.Close()
-	_ = remote.Remove(spec.remotePath + ".nyapart")
+	remotePath, err := resolveRemoteInputPath(remote, spec.remotePath)
+	if err != nil {
+		return
+	}
+	_ = remote.Remove(remotePath + ".nyapart")
 }
 
 func (s *Service) runUpload(ctx context.Context, job *transferJob) error {
@@ -279,7 +378,11 @@ func (s *Service) runUpload(ctx context.Context, job *transferJob) error {
 	}
 	defer client.Close()
 	defer remote.Close()
-	tempPath := job.spec.remotePath + ".nyapart"
+	remotePath, err := resolveRemoteInputPath(remote, job.spec.remotePath)
+	if err != nil {
+		return err
+	}
+	tempPath := remotePath + ".nyapart"
 	var offset int64
 	if info, statErr := remote.Stat(tempPath); statErr == nil {
 		offset = info.Size()
@@ -288,7 +391,7 @@ func (s *Service) runUpload(ctx context.Context, job *transferJob) error {
 		}
 	}
 	if !job.spec.overwrite {
-		if _, statErr := remote.Stat(job.spec.remotePath); statErr == nil {
+		if _, statErr := remote.Stat(remotePath); statErr == nil {
 			return errors.New("remote destination already exists")
 		}
 	}
@@ -319,9 +422,9 @@ func (s *Service) runUpload(ctx context.Context, job *transferJob) error {
 		return err
 	}
 	if job.spec.overwrite {
-		_ = remote.Remove(job.spec.remotePath)
+		_ = remote.Remove(remotePath)
 	}
-	return remote.Rename(tempPath, job.spec.remotePath)
+	return remote.Rename(tempPath, remotePath)
 }
 
 func (s *Service) runDownload(ctx context.Context, job *transferJob) error {
@@ -331,7 +434,11 @@ func (s *Service) runDownload(ctx context.Context, job *transferJob) error {
 	}
 	defer client.Close()
 	defer remote.Close()
-	source, err := remote.Open(job.spec.remotePath)
+	remotePath, err := resolveRemoteInputPath(remote, job.spec.remotePath)
+	if err != nil {
+		return err
+	}
+	source, err := remote.Open(remotePath)
 	if err != nil {
 		return err
 	}

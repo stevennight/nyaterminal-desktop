@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
   ArrowLeft, ArrowRight, Folder, FolderOpen, FolderPlus, GripHorizontal, Pause,
   Pencil, Play, RefreshCw, Square, Trash2, X
@@ -13,6 +13,7 @@ import {
   parentRemotePath,
   resolveLocalPath,
   resolveRemotePath,
+  resolveRemotePathInput,
 } from './sftpPaths'
 import type { Connection, RemoteEntry, SFTPTransfer } from './types'
 import { isPrimaryModifier } from './platformShortcuts'
@@ -25,6 +26,11 @@ const WORKSPACE_REMOTE_PATH_STORAGE_PREFIX = 'nyaterminal.sftpRemotePath:'
 const WORKSPACE_MAIN_MIN_HEIGHT = 300
 const WORKSPACE_QUEUE_MIN_HEIGHT = 180
 const WORKSPACE_SPLITTER_HEIGHT = 10
+const WORKSPACE_ROW_HEIGHT = 31
+const WORKSPACE_VIRTUAL_THRESHOLD = 80
+const WORKSPACE_VIRTUAL_OVERSCAN = 12
+const WORKSPACE_POLL_ACTIVE_MS = 500
+const WORKSPACE_POLL_IDLE_MS = 2500
 
 export function SftpWorkspace({ connection, onClose }: {
   connection: Connection
@@ -42,6 +48,17 @@ export function SftpWorkspace({ connection, onClose }: {
   const [selectedRemote, setSelectedRemote] = useState<RemoteEntry[]>([])
   const [transfers, setTransfers] = useState<SFTPTransfer[]>([])
   const [error, setError] = useState('')
+  const localReqSeqRef = useRef(0)
+  const remoteReqSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+  const refreshTransfersRef = useRef<() => void>(() => undefined)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const {
     containerRef: splitContainerRef,
     height: queueHeight,
@@ -123,6 +140,7 @@ export function SftpWorkspace({ connection, onClose }: {
 
   const loadLocal = async (next = localPath) => {
     if (!token || !localRoot) return false
+    const seq = ++localReqSeqRef.current
     setError('')
     const resolved = resolveLocalPath(localPath || localRoot || '.', next)
     const relative = localRelativePath(localRoot, resolved)
@@ -130,30 +148,44 @@ export function SftpWorkspace({ connection, onClose }: {
       return grantLocalDirectory(resolved)
     }
     try {
-      setLocalItems(await api.ListLocal(token, relative))
+      const items = await api.ListLocal(token, relative)
+      if (!mountedRef.current || seq !== localReqSeqRef.current) return false
+      setLocalItems(items)
       setLocalPath(resolved)
       setLocalPathDraft(resolved)
       setSelectedLocal([])
       persistLocalPath(localRoot, resolved)
       return true
     } catch (reason) {
-      setError(String(reason))
+      if (mountedRef.current && seq === localReqSeqRef.current) {
+        setError(String(reason))
+      }
       return false
     }
   }
 
-  const loadRemote = async (next = remotePath) => {
+  const loadRemote = async (next = remotePath, fromInput = false) => {
+    const seq = ++remoteReqSeqRef.current
     setError('')
-    const resolved = resolveRemotePath(remotePath || '.', next)
+    const resolved = fromInput
+      ? resolveRemotePathInput(remotePath || '.', next)
+      : resolveRemotePath(remotePath || '.', next)
     try {
-      setRemoteItems(await api.ListRemote(connection.id, resolved))
-      setRemotePath(resolved)
-      setRemotePathDraft(resolved)
+      const items = await api.ListRemote(connection.id, resolved)
+      if (!mountedRef.current || seq !== remoteReqSeqRef.current) return false
+      const displayPath = items.length > 0 && (resolved === '.' || resolved === '~' || resolved.startsWith('~/'))
+        ? (parentRemotePath(items[0].path) !== '.' ? parentRemotePath(items[0].path) : resolved)
+        : resolved
+      setRemoteItems(items)
+      setRemotePath(displayPath)
+      setRemotePathDraft(displayPath)
       setSelectedRemote([])
-      persistRemotePath(resolved)
+      persistRemotePath(displayPath)
       return true
     } catch (reason) {
-      setError(String(reason))
+      if (mountedRef.current && seq === remoteReqSeqRef.current) {
+        setError(String(reason))
+      }
       return false
     }
   }
@@ -165,7 +197,7 @@ export function SftpWorkspace({ connection, onClose }: {
 
   const openRemotePath = async () => {
     if (!remotePathDraft.trim()) return
-    await loadRemote(remotePathDraft)
+    await loadRemote(remotePathDraft, true)
   }
 
   useEffect(() => {
@@ -228,13 +260,51 @@ export function SftpWorkspace({ connection, onClose }: {
   }, [connection.id])
 
   useEffect(() => {
-    const update = () => void api.ListTransfers().then(values =>
-      setTransfers(values.filter(value => value.connectionId === connection.id)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)))
-    ).catch(reason => setError(String(reason)))
-    update()
-    const timer = window.setInterval(update, 500)
-    return () => window.clearInterval(timer)
+    let disposed = false
+    let inFlight = false
+    let timer = 0
+    const schedule = (delayMs: number) => {
+      if (disposed) return
+      window.clearTimeout(timer)
+      timer = window.setTimeout(run, delayMs)
+    }
+    const run = () => {
+      if (disposed || inFlight) return
+      inFlight = true
+      void api.ListTransfers()
+        .then(values => {
+          if (disposed) return
+          const next = values
+            .filter(value => value.connectionId === connection.id)
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          setTransfers(current => areWorkspaceTransfersEqual(current, next) ? current : next)
+          const hasActive = next.some(item => item.status === 'queued' || item.status === 'running')
+          schedule(hasActive ? WORKSPACE_POLL_ACTIVE_MS : WORKSPACE_POLL_IDLE_MS)
+        })
+        .catch(reason => {
+          if (!disposed) {
+            setError(String(reason))
+            schedule(WORKSPACE_POLL_IDLE_MS)
+          }
+        })
+        .finally(() => {
+          inFlight = false
+        })
+    }
+    refreshTransfersRef.current = () => {
+      window.clearTimeout(timer)
+      run()
+    }
+    const unsubscribeZmodem = window.runtime?.EventsOn?.('zmodem:status', () => {
+      refreshTransfersRef.current()
+    })
+    run()
+    return () => {
+      disposed = true
+      refreshTransfersRef.current = () => undefined
+      window.clearTimeout(timer)
+      unsubscribeZmodem?.()
+    }
   }, [connection.id])
 
   const transfer = async (
@@ -264,6 +334,7 @@ export function SftpWorkspace({ connection, onClose }: {
           )
         }
       }
+      refreshTransfersRef.current()
     } catch (reason) {
       setError(String(reason))
     }
@@ -470,20 +541,20 @@ export function SftpWorkspace({ connection, onClose }: {
               <small>{transferStatus(item)}</small>
               <div className="transfer-controls">
                 {item.mode === 'sftp' && (item.status === 'running' || item.status === 'queued') &&
-                  <button title="暂停" onClick={() => void api.PauseSFTPTransfer(item.id)}>
+                  <button title="暂停" onClick={() => void api.PauseSFTPTransfer(item.id).then(() => refreshTransfersRef.current())}>
                     <Pause size={13} />
                   </button>}
                 {item.mode === 'sftp' && (item.status === 'paused' || item.status === 'failed') &&
-                  <button title="继续" onClick={() => void api.ResumeSFTPTransfer(item.id)}>
+                  <button title="继续" onClick={() => void api.ResumeSFTPTransfer(item.id).then(() => refreshTransfersRef.current())}>
                     <Play size={13} />
                   </button>}
                 {item.mode === 'sftp' && !['completed', 'cancelled'].includes(item.status) &&
-                  <button title="取消" onClick={() => void api.CancelSFTPTransfer(item.id)}>
+                  <button title="取消" onClick={() => void api.CancelSFTPTransfer(item.id).then(() => refreshTransfersRef.current())}>
                     <Square size={12} />
                   </button>}
                 {zmodemSessionId &&
                   !['completed', 'cancelled', 'failed'].includes(item.status) &&
-                  <button title="取消" onClick={() => void api.CancelZmodem(zmodemSessionId!)}>
+                  <button title="取消" onClick={() => void api.CancelZmodem(zmodemSessionId!).then(() => refreshTransfersRef.current())}>
                     <Square size={12} />
                   </button>}
               </div>
@@ -534,6 +605,42 @@ function FileColumn({ title, root, path, items, selected, side, onChooseRoot, on
   onDropFiles: (source: 'local' | 'remote', paths: string[]) => void
   actions: ReactNode
 }) {
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(420)
+  const filesRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    setScrollTop(0)
+    if (filesRef.current) filesRef.current.scrollTop = 0
+  }, [items])
+
+  useEffect(() => {
+    const node = filesRef.current
+    if (!node || typeof ResizeObserver === 'undefined') return
+    const syncHeight = () => {
+      if (node.clientHeight > 0) setViewportHeight(node.clientHeight)
+    }
+    syncHeight()
+    const observer = new ResizeObserver(syncHeight)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+
+  const selectedSet = useMemo(() => new Set(selected), [selected])
+  const virtualWindow = useMemo(() => {
+    if (items.length <= WORKSPACE_VIRTUAL_THRESHOLD) {
+      return { entries: items, topSpacer: 0, bottomSpacer: 0 }
+    }
+    const startIndex = Math.max(0, Math.floor(scrollTop / WORKSPACE_ROW_HEIGHT) - WORKSPACE_VIRTUAL_OVERSCAN)
+    const count = Math.ceil(Math.max(viewportHeight, 260) / WORKSPACE_ROW_HEIGHT) + WORKSPACE_VIRTUAL_OVERSCAN * 2
+    const endIndex = Math.min(items.length, startIndex + count)
+    return {
+      entries: items.slice(startIndex, endIndex),
+      topSpacer: startIndex * WORKSPACE_ROW_HEIGHT,
+      bottomSpacer: Math.max(0, (items.length - endIndex) * WORKSPACE_ROW_HEIGHT),
+    }
+  }, [items, scrollTop, viewportHeight])
+
   return <section className="file-column">
     <header>
       <div>
@@ -562,6 +669,8 @@ function FileColumn({ title, root, path, items, selected, side, onChooseRoot, on
     <div className="column-head"><span>名称</span><span>大小</span><span>修改时间</span></div>
     <div
       className="column-files"
+      ref={filesRef}
+      onScroll={event => setScrollTop(event.currentTarget.scrollTop)}
       onDragOver={event => event.preventDefault()}
       onDrop={event => {
         event.preventDefault()
@@ -578,9 +687,12 @@ function FileColumn({ title, root, path, items, selected, side, onChooseRoot, on
         }
       }}
     >
-      {items.map(entry => <button
+      {virtualWindow.topSpacer > 0 && (
+        <div style={{ height: virtualWindow.topSpacer, flexShrink: 0 }} aria-hidden="true" />
+      )}
+      {virtualWindow.entries.map(entry => <button
         key={entry.path}
-        className={selected.includes(entry.path) ? 'selected' : ''}
+        className={selectedSet.has(entry.path) ? 'selected' : ''}
         draggable
         onDragStart={event => {
           const entries = onDragEntries(entry)
@@ -599,6 +711,9 @@ function FileColumn({ title, root, path, items, selected, side, onChooseRoot, on
         <small>{entry.isDir ? '目录' : formatSize(entry.size)}</small>
         <time>{formatDate(entry.modTime)}</time>
       </button>)}
+      {virtualWindow.bottomSpacer > 0 && (
+        <div style={{ height: virtualWindow.bottomSpacer, flexShrink: 0 }} aria-hidden="true" />
+      )}
     </div>
   </section>
 }
@@ -614,4 +729,25 @@ function formatDate(value: string) {
   return new Date(value).toLocaleString(undefined, {
     month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
   })
+}
+
+function areWorkspaceTransfersEqual(left: SFTPTransfer[], right: SFTPTransfer[]) {
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index]
+    const b = right[index]
+    if (
+      a.id !== b.id ||
+      a.status !== b.status ||
+      a.bytesDone !== b.bytesDone ||
+      a.totalBytes !== b.totalBytes ||
+      a.error !== b.error ||
+      a.name !== b.name ||
+      a.direction !== b.direction ||
+      a.mode !== b.mode
+    ) {
+      return false
+    }
+  }
+  return true
 }

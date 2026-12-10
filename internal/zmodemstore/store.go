@@ -37,7 +37,10 @@ type TransferUpdate struct {
 	Error        string
 }
 
-const maxReceiveSize = int64(100 << 30)
+const (
+	maxReceiveSize     = int64(100 << 30)
+	maxTransferHistory = 200
+)
 
 func New() *Store {
 	return &Store{
@@ -108,6 +111,7 @@ func (s *Store) Record(update TransferUpdate) {
 		}
 		s.transfers[id] = record
 		if isTransferTerminal(update.Status) {
+			s.pruneFinishedTransfersLocked()
 			return
 		}
 		s.active[update.SessionID] = id
@@ -127,6 +131,25 @@ func (s *Store) Record(update TransferUpdate) {
 	record.UpdatedAt = now
 	if isTransferTerminal(update.Status) {
 		delete(s.active, update.SessionID)
+		s.pruneFinishedTransfersLocked()
+	}
+}
+
+func (s *Store) pruneFinishedTransfersLocked() {
+	var finished []*sftpclient.Transfer
+	for _, transfer := range s.transfers {
+		if isTransferTerminal(transfer.Status) {
+			finished = append(finished, transfer)
+		}
+	}
+	if len(finished) <= maxTransferHistory {
+		return
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		return finished[i].UpdatedAt.Before(finished[j].UpdatedAt)
+	})
+	for _, item := range finished[:len(finished)-maxTransferHistory] {
+		delete(s.transfers, item.ID)
 	}
 }
 

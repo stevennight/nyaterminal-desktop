@@ -31,7 +31,11 @@ import (
 
 var ErrPortForwardingReserved = errors.New("SSH port forwarding is reserved for a future release")
 
-const terminalWebSocketReadLimit = 1024 * 1024
+const (
+	terminalWebSocketReadLimit = 1024 * 1024
+	pendingHostKeyTTL          = 15 * time.Minute
+	unattachedSessionTimeout   = 30 * time.Second
+)
 
 type Manager struct {
 	mu                 sync.RWMutex
@@ -45,6 +49,70 @@ type Manager struct {
 	zmodemHandler      ZmodemHandler
 }
 
+type sharedSSHClient struct {
+	mu       sync.Mutex
+	client   *ssh.Client
+	refs     int
+	unusable bool
+	closed   bool
+}
+
+func newSharedSSHClient(client *ssh.Client) *sharedSSHClient {
+	return &sharedSSHClient{client: client, refs: 1}
+}
+
+func (c *sharedSSHClient) acquire() (*ssh.Client, func(), bool) {
+	if c == nil {
+		return nil, nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.unusable || c.client == nil || c.refs <= 0 {
+		return nil, nil, false
+	}
+	c.refs++
+	var once sync.Once
+	return c.client, func() {
+		once.Do(c.release)
+	}, true
+}
+
+func (c *sharedSSHClient) release() {
+	if c == nil {
+		return
+	}
+	var toClose *ssh.Client
+	c.mu.Lock()
+	if c.refs > 0 {
+		c.refs--
+	}
+	if c.refs == 0 && !c.closed {
+		c.closed = true
+		toClose = c.client
+	}
+	c.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (c *sharedSSHClient) forceClose() {
+	if c == nil {
+		return
+	}
+	var toClose *ssh.Client
+	c.mu.Lock()
+	c.unusable = true
+	if !c.closed {
+		c.closed = true
+		toClose = c.client
+	}
+	c.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
 type terminalSession struct {
 	manager            *Manager
 	id                 string
@@ -52,6 +120,7 @@ type terminalSession struct {
 	token              string
 	attached           bool
 	client             *ssh.Client
+	sharedClient       *sharedSSHClient
 	session            *ssh.Session
 	stdin              io.WriteCloser
 	encoding           encoding.Encoding
@@ -62,6 +131,9 @@ type terminalSession struct {
 	zmodem             *zmodemTransfer
 	detector           backendZmodemDetector
 	zmodemDiscardUntil time.Time
+	zmodemDiscardCap   time.Time
+	zmodemPostOO       int
+	zmodemPostOOUntil  time.Time
 }
 
 type StartRequest struct {
@@ -99,6 +171,7 @@ type PendingHostKey struct {
 	Fingerprint string `json:"fingerprint"`
 	PublicKey   []byte `json:"publicKey"`
 	Changed     bool   `json:"changed"`
+	createdAt   time.Time
 }
 
 type InteractiveChallenge struct {
@@ -161,13 +234,22 @@ func (m *Manager) SetZmodemHandler(handler ZmodemHandler) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) Close() error {
+func (m *Manager) CloseAllSessions() {
 	m.mu.Lock()
+	sessions := make([]*terminalSession, 0, len(m.sessions))
 	for _, session := range m.sessions {
-		session.close()
+		sessions = append(sessions, session)
 	}
 	m.sessions = make(map[string]*terminalSession)
+	m.pending = make(map[string]PendingHostKey)
 	m.mu.Unlock()
+	for _, session := range sessions {
+		session.forceClose()
+	}
+}
+
+func (m *Manager) Close() error {
+	m.CloseAllSessions()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return m.server.Shutdown(ctx)
@@ -225,22 +307,29 @@ func (m *Manager) Start(ctx context.Context, request StartRequest) (StartResult,
 		return StartResult{}, err
 	}
 	entry := &terminalSession{
-		manager: m,
-		id:      id, connectionID: connection.ID,
-		token: token, client: client, session: sshSession, stdin: stdin,
-		encoding: terminalEncoding(connection.Encoding),
-		output:   make(chan []byte, 256), done: make(chan struct{}),
+		manager:      m,
+		id:           id,
+		connectionID: connection.ID,
+		token:        token,
+		client:       client,
+		sharedClient: newSharedSSHClient(client),
+		session:      sshSession,
+		stdin:        stdin,
+		encoding:     terminalEncoding(connection.Encoding),
+		output:       make(chan []byte, 256),
+		done:         make(chan struct{}),
 	}
 	sshSession.Stdout = channelWriter{session: entry}
 	sshSession.Stderr = channelWriter{session: entry}
 	if err := sshSession.Shell(); err != nil {
-		entry.close()
+		entry.forceClose()
 		return StartResult{}, err
 	}
 	m.mu.Lock()
 	m.sessions[id] = entry
 	m.mu.Unlock()
 	go m.keepAlive(connection, entry)
+	go m.expireUnattachedSession(id, entry)
 	go func() {
 		_ = sshSession.Wait()
 		entry.close()
@@ -252,6 +341,24 @@ func (m *Manager) Start(ctx context.Context, request StartRequest) (StartResult,
 		SessionID: id,
 		URL:       "ws://" + m.address + "/session/" + id + "?token=" + token,
 	}, nil
+}
+
+func (m *Manager) expireUnattachedSession(id string, session *terminalSession) {
+	timer := time.NewTimer(unattachedSessionTimeout)
+	defer timer.Stop()
+	select {
+	case <-session.done:
+		return
+	case <-timer.C:
+		m.mu.Lock()
+		if current := m.sessions[id]; current == session && !session.attached {
+			delete(m.sessions, id)
+			m.mu.Unlock()
+			session.forceClose()
+			return
+		}
+		m.mu.Unlock()
+	}
 }
 
 func (m *Manager) BorrowConnection(connectionID string) *ssh.Client {
@@ -267,6 +374,25 @@ func (m *Manager) BorrowConnection(connectionID string) *ssh.Client {
 		}
 	}
 	return nil
+}
+
+func (m *Manager) BorrowConnectionLease(connectionID string) (*ssh.Client, func()) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, session := range m.sessions {
+		if session.connectionID != connectionID {
+			continue
+		}
+		select {
+		case <-session.done:
+			continue
+		default:
+		}
+		if client, release, ok := session.sharedClient.acquire(); ok {
+			return client, release
+		}
+	}
+	return nil, nil
 }
 
 func (m *Manager) DialConnection(ctx context.Context, connectionID string, responses []string) (*ssh.Client, error) {
@@ -327,8 +453,14 @@ func (m *Manager) CancelZmodem(sessionID string) error {
 
 func (m *Manager) PendingHostKey(id string) (PendingHostKey, bool) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	value, ok := m.pending[id]
+	m.mu.RUnlock()
+	if ok && !value.createdAt.IsZero() && time.Since(value.createdAt) > pendingHostKeyTTL {
+		m.mu.Lock()
+		delete(m.pending, id)
+		m.mu.Unlock()
+		return PendingHostKey{}, false
+	}
 	return value, ok
 }
 
@@ -339,7 +471,7 @@ func (m *Manager) AcceptHostKey(ctx context.Context, id string) error {
 		delete(m.pending, id)
 	}
 	m.mu.Unlock()
-	if !ok {
+	if !ok || (!pending.createdAt.IsZero() && time.Since(pending.createdAt) > pendingHostKeyTTL) {
 		return errors.New("pending host key not found")
 	}
 	return m.store.PutHostTrust(ctx, store.HostTrust{
@@ -426,11 +558,18 @@ func (m *Manager) hostKeyCallback(ctx context.Context) ssh.HostKeyCallback {
 }
 
 func (m *Manager) addPending(hostPort string, key ssh.PublicKey, changed bool) PendingHostKey {
+	now := time.Now()
 	pending := PendingHostKey{
 		ID: uuid.NewString(), HostPort: hostPort, Algorithm: key.Type(),
 		Fingerprint: ssh.FingerprintSHA256(key), PublicKey: key.Marshal(), Changed: changed,
+		createdAt: now,
 	}
 	m.mu.Lock()
+	for id, existing := range m.pending {
+		if !existing.createdAt.IsZero() && now.Sub(existing.createdAt) > pendingHostKeyTTL {
+			delete(m.pending, id)
+		}
+	}
 	m.pending[pending.ID] = pending
 	m.mu.Unlock()
 	return pending
@@ -579,7 +718,7 @@ func (m *Manager) keepAlive(connection model.Connection, session *terminalSessio
 		case <-ticker.C:
 			_, _, err := session.client.SendRequest("keepalive@openssh.com", true, nil)
 			if err != nil {
-				session.close()
+				session.forceClose()
 				return
 			}
 		}
@@ -634,6 +773,7 @@ func (m *Manager) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			session.onUserTerminalInput()
 			if _, err := session.stdin.Write(data); err != nil {
 				readDone <- err
 				return
@@ -690,10 +830,25 @@ func (w channelWriter) Write(data []byte) (int, error) {
 func (s *terminalSession) close() {
 	s.closeOnce.Do(func() {
 		close(s.done)
-		_ = s.stdin.Close()
-		_ = s.session.Close()
-		_ = s.client.Close()
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
+		if s.session != nil {
+			_ = s.session.Close()
+		}
+		if s.sharedClient != nil {
+			s.sharedClient.release()
+		} else if s.client != nil {
+			_ = s.client.Close()
+		}
 	})
+}
+
+func (s *terminalSession) forceClose() {
+	if s.sharedClient != nil {
+		s.sharedClient.forceClose()
+	}
+	s.close()
 }
 
 func allowedWebSocketOrigin(origin string) bool {

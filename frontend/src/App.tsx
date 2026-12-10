@@ -1595,7 +1595,9 @@ export function App() {
       </main>
 
       {activeTab?.sftp && (
-        <SftpPanel connection={activeTab.connection}
+        <SftpPanel key={activeTab.id}
+          connection={activeTab.connection}
+          sessionReady={Boolean(activeTab.sshSessionId)}
           onOpenWorkspace={() => setSftpWorkspace(activeTab.connection)}
           onClose={() => setSessions(current => current.map(item =>
             item.id === activeTab.id ? { ...item, sftp: false } : item

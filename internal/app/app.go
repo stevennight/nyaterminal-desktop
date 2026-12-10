@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -378,13 +380,11 @@ func (a *App) DisableSystemUnlock() error {
 func (a *App) Lock() error {
 	settings, err := a.store.Settings(a.context())
 	if err == nil && settings.DisconnectOnLock {
-		a.sftp.Close()
-		_ = a.ssh.Close()
-		newManager, managerErr := sshclient.NewManager(a.store)
-		if managerErr == nil {
-			a.ssh = newManager
-			newManager.SetInteractiveHandler(a.handleInteractiveChallenge)
-			a.sftp = sftpclient.New(newManager)
+		if a.sftp != nil {
+			a.sftp.Reset()
+		}
+		if a.ssh != nil {
+			a.ssh.CloseAllSessions()
 		}
 	}
 	a.vault.Lock()
@@ -435,18 +435,27 @@ func (a *App) ListConnections() ([]model.Connection, error) {
 func (a *App) SaveConnection(value model.Connection) (model.Connection, error) {
 	result, err := a.store.PutConnection(a.context(), value)
 	if err == nil {
+		if a.sftp != nil {
+			a.sftp.EvictConnection(result.ID)
+		}
 		a.triggerSyncSoon()
 	}
 	return result, err
 }
 
 func (a *App) DeleteConnection(id string) error {
+	if a.sftp != nil {
+		a.sftp.EvictConnection(id)
+	}
 	return a.store.DeleteConnection(a.context(), id)
 }
 
 func (a *App) SaveCredential(value model.Credential) (model.Credential, error) {
 	result, err := a.store.PutCredential(a.context(), value)
 	if err == nil {
+		if a.sftp != nil {
+			a.sftp.Reset()
+		}
 		a.triggerSyncSoon()
 	}
 	return result, err
@@ -714,8 +723,52 @@ func (a *App) UploadFile(connectionID, remoteDirectory string) (sftpclient.Trans
 	if err != nil || localPath == "" {
 		return sftpclient.Transfer{}, err
 	}
-	remotePath := filepath.ToSlash(filepath.Join(remoteDirectory, filepath.Base(localPath)))
-	return a.sftp.StartUpload(connectionID, localPath, remotePath, false)
+	fileName := filepath.Base(localPath)
+	remotePath := joinRemoteUploadPath(remoteDirectory, fileName)
+	overwrite := false
+	if existing, listErr := a.sftp.ListRemote(a.context(), connectionID, remoteDirectory); listErr == nil {
+		for _, item := range existing {
+			if item.Name == fileName {
+				if item.IsDir {
+					return sftpclient.Transfer{}, fmt.Errorf("远端已存在同名目录 %s", fileName)
+				}
+				choice, dialogErr := runtime.MessageDialog(a.context(), runtime.MessageDialogOptions{
+					Type:          runtime.QuestionDialog,
+					Title:         "覆盖远端文件",
+					Message:       fmt.Sprintf("远端已存在 %s，是否覆盖？", fileName),
+					Buttons:       []string{"覆盖", "取消"},
+					DefaultButton: "取消",
+					CancelButton:  "取消",
+				})
+				if dialogErr != nil {
+					return sftpclient.Transfer{}, dialogErr
+				}
+				if choice != "覆盖" && choice != "Yes" && choice != "OK" {
+					return sftpclient.Transfer{}, nil
+				}
+				overwrite = true
+				break
+			}
+		}
+	}
+	return a.sftp.StartUpload(connectionID, localPath, remotePath, overwrite)
+}
+
+func joinRemoteUploadPath(remoteDirectory, fileName string) string {
+	cleanDir := strings.TrimSpace(strings.ReplaceAll(remoteDirectory, "\\", "/"))
+	if cleanDir == "" || cleanDir == "." {
+		return fileName
+	}
+	if len(cleanDir) >= 2 && cleanDir[1] == ':' {
+		return strings.TrimRight(cleanDir, "/") + "/" + fileName
+	}
+	if cleanDir == "~" {
+		return "~/" + fileName
+	}
+	if strings.HasPrefix(cleanDir, "~/") {
+		return strings.TrimRight(cleanDir, "/") + "/" + fileName
+	}
+	return path.Join(cleanDir, fileName)
 }
 
 func (a *App) DownloadFile(

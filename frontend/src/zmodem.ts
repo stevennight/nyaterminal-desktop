@@ -18,7 +18,14 @@ const fileSelectionCancelDelayMs = 150
 const progressStatusIntervalMs = 250
 const zmodemYieldEveryBytes = 512 * 1024
 const receiveWriteBatchBytes = 512 * 1024
-const zmodemCancelSuppressMs = 1200
+const zmodemCancelSuppressMs = 400
+const zmodemCancelMaxSuppressMs = 1500
+const terminalRestorePatterns = [
+  encoder.encode('\x1b[?1049l'),
+  encoder.encode('\x1b[?1047l'),
+  encoder.encode('\x1b[?47l'),
+  encoder.encode('\x1b[?25h'),
+]
 
 // zmodem2 deliberately exposes protocol state machines rather than terminal
 // detection. This adapter keeps the protocol isolated from the terminal and
@@ -38,7 +45,9 @@ export class ZmodemAdapter {
   private receiveWarnings: string[] = []
   private receiverFlush = Promise.resolve()
   private receiverInput = new Uint8Array()
+  private senderInput = new Uint8Array()
   private protocolDiscardUntil = 0
+  private protocolDiscardCap = 0
   private sendFiles: File[] = []
   private sendIndex = 0
   private selectingFile = false
@@ -49,7 +58,11 @@ export class ZmodemAdapter {
 
   consume(data: Uint8Array) {
     if (this.shouldDiscardProtocolInput()) {
-      this.protocolDiscardUntil = Date.now() + zmodemCancelSuppressMs
+      const restore = extractTerminalRestoreBytes(data)
+      if (restore.length) this.callbacks.toTerminal(restore)
+      if (data.includes(0x18) && Date.now() < this.protocolDiscardCap) {
+        this.protocolDiscardUntil = Math.min(this.protocolDiscardCap, Date.now() + zmodemCancelSuppressMs)
+      }
       this.callbacks.onTransferActivity?.()
       return
     }
@@ -146,6 +159,14 @@ export class ZmodemAdapter {
           if (warning) this.receiveWarnings.push(warning)
           this.setStatus(zmodemReceiveCompleteMessage(this.receiveName, warning))
         } else if (event === ReceiverEvent.SessionComplete) {
+          let finalOut = receiver.drainOutgoing()
+          while (finalOut.length) {
+            this.callbacks.send(finalOut)
+            this.callbacks.onTransferActivity?.()
+            finalOut = receiver.drainOutgoing()
+          }
+          const trailing = trimHexTrailerAndOO(this.receiverInput)
+          this.receiverInput = new Uint8Array()
           this.receiver = undefined
           this.callbacks.onActive?.(false)
           const warning = this.receiveWarnings.length
@@ -153,6 +174,8 @@ export class ZmodemAdapter {
             : ''
           this.setStatus(`ZMODEM 接收完成${warning}`)
           this.receiveWarnings = []
+          if (trailing.length) this.consume(trailing)
+          return progress
         }
       }
       for (let fileData = receiver.drainFile(); fileData.length; fileData = receiver.drainFile()) {
@@ -261,11 +284,11 @@ export class ZmodemAdapter {
       }
       settle(() => {
         this.sendFiles = files
+        this.senderInput = new Uint8Array()
         this.sender = new Sender(false)
         this.callbacks.onActive?.(true)
-        this.sender.feedIncoming(initialData)
         this.startCurrentFile()
-        this.queueSenderFlush()
+        this.consumeSender(initialData)
       })
     }
     input.oncancel = cancelSelection
@@ -275,31 +298,49 @@ export class ZmodemAdapter {
 
   private consumeSender(data: Uint8Array) {
     if (!this.sender) return
-    this.sender.feedIncoming(data)
+    this.senderInput = concatBytes(this.senderInput, data)
     this.queueSenderFlush()
   }
 
   private queueSenderFlush() {
     this.senderFlush = this.senderFlush
-      .then(() => this.flushSender())
+      .then(() => this.flushSenderLoop())
       .catch(error => {
         this.sender = undefined
+        this.senderInput = new Uint8Array()
         this.callbacks.onActive?.(false)
         this.setStatus(String(error))
       })
   }
 
-  private async flushSender() {
+  private async flushSenderLoop() {
+    while (this.sender) {
+      let consumed = 0
+      if (this.senderInput.length) {
+        consumed = this.sender.feedIncoming(this.senderInput)
+        if (consumed > 0) {
+          this.senderInput = this.senderInput.slice(consumed)
+        }
+      }
+      const progressed = await this.flushSender()
+      if (!this.sender || (consumed === 0 && !progressed)) break
+    }
+  }
+
+  private async flushSender(): Promise<boolean> {
     const sender = this.sender
-    if (!sender) return
+    if (!sender) return false
+    let progressed = false
     let bytesSinceYield = 0
     let outgoing = sender.drainOutgoing()
     if (outgoing.length) {
+      progressed = true
       this.callbacks.send(outgoing)
       bytesSinceYield += outgoing.length
       this.callbacks.onTransferActivity?.()
     }
     for (let request = sender.pollFile(); request; request = sender.pollFile()) {
+      progressed = true
       const file = this.sendFiles[this.sendIndex]
       const chunk = new Uint8Array(await file.slice(request.offset, request.offset + request.len).arrayBuffer())
       sender.feedFile(chunk)
@@ -313,29 +354,41 @@ export class ZmodemAdapter {
         this.callbacks.onTransferActivity?.()
       }
       bytesSinceYield = await this.maybeYieldSender(bytesSinceYield)
-      if (this.sender !== sender) return
+      if (this.sender !== sender) return progressed
     }
     for (let event = sender.pollEvent(); event; event = sender.pollEvent()) {
+      progressed = true
       if (event === SenderEvent.FileComplete) {
         this.setStatus(`已发送 ${this.sendFiles[this.sendIndex].name}`)
         this.sendIndex++
         if (this.sendIndex < this.sendFiles.length) this.startCurrentFile()
         else sender.finishSession()
       } else if (event === SenderEvent.SessionComplete) {
+        outgoing = sender.drainOutgoing()
+        if (outgoing.length) {
+          this.callbacks.send(outgoing)
+          this.callbacks.onTransferActivity?.()
+        }
+        const trailing = trimHexTrailer(this.senderInput)
+        this.senderInput = new Uint8Array()
         this.sender = undefined
         this.sendFiles = []
         this.sendIndex = 0
         this.callbacks.onActive?.(false)
         this.setStatus('ZMODEM 发送完成')
+        if (trailing.length) this.consume(trailing)
+        return true
       }
     }
     outgoing = sender.drainOutgoing()
     if (outgoing.length) {
+      progressed = true
       this.callbacks.send(outgoing)
       bytesSinceYield += outgoing.length
       this.callbacks.onTransferActivity?.()
     }
     await this.maybeYieldSender(bytesSinceYield)
+    return progressed
   }
 
   private startCurrentFile() {
@@ -347,7 +400,9 @@ export class ZmodemAdapter {
     this.selectingFile = false
     const handle = this.receiveHandle
     this.receiveGeneration++
-    this.protocolDiscardUntil = Date.now() + zmodemCancelSuppressMs
+    const now = Date.now()
+    this.protocolDiscardUntil = now + zmodemCancelSuppressMs
+    this.protocolDiscardCap = now + zmodemCancelMaxSuppressMs
     this.callbacks.send(new Uint8Array(8).fill(0x18))
     this.receiver = undefined
     this.sender = undefined
@@ -356,6 +411,7 @@ export class ZmodemAdapter {
     this.receiveBatchBytes = 0
     this.receiveWarnings = []
     this.receiverInput = new Uint8Array()
+    this.senderInput = new Uint8Array()
     this.receiveQueue = this.receiveQueue.catch(() => undefined).then(() => undefined)
     this.sendFiles = []
     this.sendIndex = 0
@@ -555,4 +611,45 @@ function formatSize(value: number) {
   if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`
   if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`
   return `${(value / 1024 ** 3).toFixed(1)} GB`
+}
+
+function isHexTrailerByte(byte: number) {
+  return byte === 0x0d || byte === 0x0a || byte === 0x8d || byte === 0x8a || byte === 0x11
+}
+
+function trimHexTrailer(data: Uint8Array) {
+  let index = 0
+  while (index < data.length && isHexTrailerByte(data[index])) index++
+  return data.slice(index)
+}
+
+function trimHexTrailerAndOO(data: Uint8Array) {
+  const trimmed = trimHexTrailer(data)
+  if (trimmed.length >= 2 && trimmed[0] === 0x4f && trimmed[1] === 0x4f) {
+    return trimmed.slice(2)
+  }
+  return trimmed
+}
+
+function extractTerminalRestoreBytes(data: Uint8Array) {
+  if (!data.includes(0x1b)) return new Uint8Array()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (let i = 0; i < data.length;) {
+    let matched: Uint8Array | undefined
+    if (data[i] === 0x1b) {
+      matched = terminalRestorePatterns.find(pattern =>
+        i + pattern.length <= data.length &&
+        pattern.every((value, idx) => data[i + idx] === value)
+      )
+    }
+    if (matched) {
+      chunks.push(matched)
+      total += matched.length
+      i += matched.length
+    } else {
+      i++
+    }
+  }
+  return total ? concatChunks(chunks, total) : new Uint8Array()
 }

@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
-  ArrowDownToLine, ArrowUpFromLine, Folder, FolderPlus, GripHorizontal, Maximize2,
+  ArrowDownToLine, ArrowLeft, ArrowUpFromLine, Folder, FolderPlus, GripHorizontal, Maximize2,
   Pause, Pencil, Play, RefreshCw, Square, Trash2, X
 } from 'lucide-react'
 import { api } from './bridge'
 import { ContextMenu, type ContextMenuItem } from './ContextMenu'
-import { parentRemotePath, resolveRemotePath } from './sftpPaths'
+import { parentRemotePath, resolveRemotePath, resolveRemotePathInput } from './sftpPaths'
 import type { Connection, RemoteEntry, SFTPTransfer } from './types'
 import { useVerticalSplit } from './useVerticalSplit'
 
@@ -15,6 +15,11 @@ const PANEL_REMOTE_PATH_STORAGE_PREFIX = 'nyaterminal.sftpRemotePath:'
 const PANEL_FILE_MIN_HEIGHT = 220
 const PANEL_TRANSFER_MIN_HEIGHT = 120
 const PANEL_SPLITTER_HEIGHT = 10
+const PANEL_ROW_HEIGHT = 35
+const PANEL_VIRTUAL_THRESHOLD = 80
+const PANEL_VIRTUAL_OVERSCAN = 12
+const PANEL_POLL_ACTIVE_MS = 700
+const PANEL_POLL_IDLE_MS = 2500
 
 type ContextMenuState = {
   x: number
@@ -27,8 +32,9 @@ type RenameState = {
   value: string
 }
 
-export function SftpPanel({ connection, onClose, onOpenWorkspace }: {
+export function SftpPanel({ connection, sessionReady = true, onClose, onOpenWorkspace }: {
   connection: Connection
+  sessionReady?: boolean
   onClose: () => void
   onOpenWorkspace: () => void
 }) {
@@ -41,6 +47,13 @@ export function SftpPanel({ connection, onClose, onOpenWorkspace }: {
   const [transfers, setTransfers] = useState<SFTPTransfer[]>([])
   const [contextMenu, setContextMenu] = useState<ContextMenuState>()
   const [renaming, setRenaming] = useState<RenameState>()
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(420)
+  const fileListRef = useRef<HTMLDivElement | null>(null)
+  const requestSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+  const hasLoadedOnceRef = useRef(false)
+  const refreshTransfersRef = useRef<() => void>(() => undefined)
   const {
     containerRef: panelBodyRef,
     height: transferHeight,
@@ -52,61 +65,152 @@ export function SftpPanel({ connection, onClose, onOpenWorkspace }: {
   })
   const storageKey = `${PANEL_REMOTE_PATH_STORAGE_PREFIX}${connection.id}`
 
-  const load = async (next = remotePath) => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    const node = fileListRef.current
+    if (!node || typeof ResizeObserver === 'undefined') return
+    const syncHeight = () => {
+      if (node.clientHeight > 0) setViewportHeight(node.clientHeight)
+    }
+    syncHeight()
+    const observer = new ResizeObserver(syncHeight)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+
+  const load = useCallback(async (next = remotePath) => {
+    const seq = ++requestSeqRef.current
     setBusy(true)
     setError('')
     try {
       const resolved = next.trim() || '.'
-      setEntries(await api.ListRemote(connection.id, resolved))
-      setRemotePath(resolved)
-      setRemotePathDraft(resolved)
+      const listed = await api.ListRemote(connection.id, resolved)
+      if (!mountedRef.current || seq !== requestSeqRef.current) {
+        return false
+      }
+      const displayPath = inferCanonicalRemotePath(resolved, listed)
+      hasLoadedOnceRef.current = true
+      setEntries(listed)
+      setRemotePath(displayPath)
+      setRemotePathDraft(displayPath)
       setSelected(undefined)
       setContextMenu(undefined)
       setRenaming(undefined)
-      window.localStorage.setItem(storageKey, resolved)
+      setScrollTop(0)
+      if (fileListRef.current) fileListRef.current.scrollTop = 0
+      try {
+        window.localStorage.setItem(storageKey, displayPath)
+      } catch {
+        // Ignore storage quota failures.
+      }
       return true
     } catch (value) {
-      setError(String(value))
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setError(String(value))
+      }
       return false
     } finally {
-      setBusy(false)
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setBusy(false)
+      }
     }
-  }
+  }, [connection.id, remotePath, storageKey])
+
+  const initializeDirectory = useCallback(async (isCancelled: () => boolean) => {
+    let stored = ''
+    try {
+      stored = window.localStorage.getItem(storageKey)?.trim() ?? ''
+    } catch {
+      stored = ''
+    }
+    if (stored) {
+      if (isCancelled()) return
+      const loaded = await load(stored)
+      if (loaded || isCancelled()) {
+        return
+      }
+    }
+    try {
+      const workingDirectory = await api.GetRemoteWorkingDirectory(connection.id)
+      if (isCancelled()) return
+      const loaded = await load(workingDirectory || '.')
+      if (loaded) return
+    } catch {
+      if (!isCancelled()) await load('.')
+    }
+  }, [connection.id, load, storageKey])
 
   useEffect(() => {
     let cancelled = false
-    const init = async () => {
-      const stored = window.localStorage.getItem(storageKey)?.trim()
-      if (stored) {
-        if (cancelled) return
-        const loaded = await load(stored)
-        if (loaded) {
-          return
-        }
-      }
-      try {
-        const workingDirectory = await api.GetRemoteWorkingDirectory(connection.id)
-        if (cancelled) return
-        const loaded = await load(workingDirectory || '.')
-        if (loaded) return
-      } catch {
-        if (!cancelled) await load('.')
-      }
-    }
-    void init()
+    hasLoadedOnceRef.current = false
+    void initializeDirectory(() => cancelled)
     return () => {
       cancelled = true
+      requestSeqRef.current++
     }
   }, [connection.id])
 
   useEffect(() => {
-    const update = () => void api.ListTransfers().then(values =>
-      setTransfers(values.filter(value => value.connectionId === connection.id)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)))
-    ).catch(value => setError(String(value)))
-    update()
-    const timer = window.setInterval(update, 700)
-    return () => window.clearInterval(timer)
+    if (!sessionReady || hasLoadedOnceRef.current) return
+    let cancelled = false
+    void initializeDirectory(() => cancelled)
+    return () => {
+      cancelled = true
+    }
+  }, [sessionReady, initializeDirectory])
+
+  useEffect(() => {
+    let disposed = false
+    let inFlight = false
+    let timer = 0
+    const schedule = (delayMs: number) => {
+      if (disposed) return
+      window.clearTimeout(timer)
+      timer = window.setTimeout(run, delayMs)
+    }
+    const run = () => {
+      if (disposed || inFlight) return
+      inFlight = true
+      void api.ListTransfers()
+        .then(values => {
+          if (disposed) return
+          const next = values
+            .filter(value => value.connectionId === connection.id)
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          setTransfers(current => areTransfersEqual(current, next) ? current : next)
+          const hasActive = next.some(item => item.status === 'queued' || item.status === 'running')
+          schedule(hasActive ? PANEL_POLL_ACTIVE_MS : PANEL_POLL_IDLE_MS)
+        })
+        .catch(value => {
+          if (!disposed) {
+            setError(String(value))
+            schedule(PANEL_POLL_IDLE_MS)
+          }
+        })
+        .finally(() => {
+          inFlight = false
+        })
+    }
+    refreshTransfersRef.current = () => {
+      window.clearTimeout(timer)
+      run()
+    }
+    const unsubscribeZmodem = window.runtime?.EventsOn?.('zmodem:status', () => {
+      refreshTransfersRef.current()
+    })
+    run()
+    return () => {
+      disposed = true
+      refreshTransfersRef.current = () => undefined
+      window.clearTimeout(timer)
+      unsubscribeZmodem?.()
+    }
   }, [connection.id])
 
   const panelStyle = useMemo(() => ({
@@ -153,6 +257,7 @@ export function SftpPanel({ connection, onClose, onOpenWorkspace }: {
       return
     }
     await api.DownloadFile(connection.id, entry.path, entry.name)
+    refreshTransfersRef.current()
   }
   const copyPath = async (entry = selected) => {
     if (!entry) return
@@ -199,13 +304,35 @@ export function SftpPanel({ connection, onClose, onOpenWorkspace }: {
     })
   }
 
+  const parentPath = useMemo(() => parentRemotePath(remotePath || '.'), [remotePath])
+  const canNavigateParent = Boolean(remotePath) && parentPath !== remotePath
+
+  const virtualWindow = useMemo(() => {
+    if (entries.length <= PANEL_VIRTUAL_THRESHOLD) {
+      return { items: entries, topSpacer: 0, bottomSpacer: 0 }
+    }
+    const startIndex = Math.max(0, Math.floor(scrollTop / PANEL_ROW_HEIGHT) - PANEL_VIRTUAL_OVERSCAN)
+    const count = Math.ceil(Math.max(viewportHeight, 260) / PANEL_ROW_HEIGHT) + PANEL_VIRTUAL_OVERSCAN * 2
+    const endIndex = Math.min(entries.length, startIndex + count)
+    return {
+      items: entries.slice(startIndex, endIndex),
+      topSpacer: startIndex * PANEL_ROW_HEIGHT,
+      bottomSpacer: Math.max(0, (entries.length - endIndex) * PANEL_ROW_HEIGHT),
+    }
+  }, [entries, scrollTop, viewportHeight])
+
   return (
     <>
     <aside className="sftp-panel" style={panelStyle}>
       <header>
         <strong>SFTP</strong>
         <div className="icon-actions">
-          <button title="上传文件" onClick={() => void api.UploadFile(connection.id, remotePath)
+          <button title="返回上级" disabled={!canNavigateParent || busy}
+            onClick={() => void load(parentPath)}>
+            <ArrowLeft size={16} />
+          </button>
+          <button title="上传文件" onClick={() => void api.UploadFile(connection.id, remotePath || '.')
+            .then(() => refreshTransfersRef.current())
             .catch(value => setError(String(value)))}>
             <ArrowUpFromLine size={16} />
           </button>
@@ -221,34 +348,44 @@ export function SftpPanel({ connection, onClose, onOpenWorkspace }: {
             <Trash2 size={15} />
           </button>
           <button title="打开双栏 SFTP" onClick={onOpenWorkspace}><Maximize2 size={16} /></button>
-          <button title="刷新" onClick={() => void load()}><RefreshCw size={16} /></button>
+          <button title="刷新" disabled={busy} onClick={() => void load()}><RefreshCw size={16} /></button>
           <button title="关闭" onClick={onClose}><X size={16} /></button>
         </div>
       </header>
       <input className="path-input" value={remotePathDraft}
+        spellCheck={false}
+        autoComplete="off"
         onChange={event => setRemotePathDraft(event.target.value)}
         onKeyDown={event => {
           if (event.key === 'Enter') {
-            void load(resolveRemotePath(remotePath, remotePathDraft))
+            void load(resolveRemotePathInput(remotePath || '.', remotePathDraft))
           }
         }} />
       {error && <div className="inline-error">{error}</div>}
       <div className="panel-main" ref={panelBodyRef}>
-        <div className="file-list" onClick={event => {
-          if (event.target === event.currentTarget) {
-            setSelected(undefined)
-            setContextMenu(undefined)
-          }
-        }}>
+        <div
+          className="file-list"
+          ref={fileListRef}
+          onScroll={event => setScrollTop(event.currentTarget.scrollTop)}
+          onClick={event => {
+            if (event.target === event.currentTarget) {
+              setSelected(undefined)
+              setContextMenu(undefined)
+            }
+          }}>
           {busy && <div className="empty">正在读取目录…</div>}
-          {!busy && entries.map(entry => (
+          {!busy && !entries.length && !error && <div className="empty">当前目录为空</div>}
+          {!busy && virtualWindow.topSpacer > 0 && (
+            <div style={{ height: virtualWindow.topSpacer, flexShrink: 0 }} aria-hidden="true" />
+          )}
+          {!busy && virtualWindow.items.map(entry => (
             <div className={`file-row ${selected?.path === entry.path ? 'selected' : ''}`} key={entry.path}
               onClick={() => {
                 setSelected(entry)
                 setContextMenu(undefined)
               }}
               onContextMenu={event => showEntryContextMenu(event, entry)}
-              onDoubleClick={() => entry.isDir && void load(entry.path)}>
+              onDoubleClick={() => !busy && entry.isDir && void load(entry.path)}>
               {entry.isDir ? <Folder size={16} /> : <span className="file-dot" />}
               <span className="file-name">{entry.name}</span>
               <span className="file-size">{entry.isDir ? '' : formatSize(entry.size)}</span>
@@ -263,6 +400,9 @@ export function SftpPanel({ connection, onClose, onOpenWorkspace }: {
               )}
             </div>
           ))}
+          {!busy && virtualWindow.bottomSpacer > 0 && (
+            <div style={{ height: virtualWindow.bottomSpacer, flexShrink: 0 }} aria-hidden="true" />
+          )}
         </div>
         <div
           className="panel-splitter"
@@ -286,20 +426,20 @@ export function SftpPanel({ connection, onClose, onOpenWorkspace }: {
           <small>{transferStatus(item)}</small>
           <div>
             {item.mode === 'sftp' && (item.status === 'running' || item.status === 'queued') &&
-              <button title="暂停" onClick={() => void api.PauseSFTPTransfer(item.id)}>
+              <button title="暂停" onClick={() => void api.PauseSFTPTransfer(item.id).then(() => refreshTransfersRef.current())}>
                 <Pause size={12} />
               </button>}
             {item.mode === 'sftp' && (item.status === 'paused' || item.status === 'failed') &&
-              <button title="继续" onClick={() => void api.ResumeSFTPTransfer(item.id)}>
+              <button title="继续" onClick={() => void api.ResumeSFTPTransfer(item.id).then(() => refreshTransfersRef.current())}>
                 <Play size={12} />
               </button>}
             {item.mode === 'sftp' && !['completed', 'cancelled'].includes(item.status) &&
-              <button title="取消" onClick={() => void api.CancelSFTPTransfer(item.id)}>
+              <button title="取消" onClick={() => void api.CancelSFTPTransfer(item.id).then(() => refreshTransfersRef.current())}>
                 <Square size={11} />
               </button>}
             {zmodemSessionId &&
               !['completed', 'cancelled', 'failed'].includes(item.status) &&
-              <button title="取消" onClick={() => void api.CancelZmodem(zmodemSessionId!)}>
+              <button title="取消" onClick={() => void api.CancelZmodem(zmodemSessionId!).then(() => refreshTransfersRef.current())}>
                 <Square size={11} />
               </button>}
           </div>
@@ -390,4 +530,33 @@ function formatSize(value: number) {
   if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`
   if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`
   return `${(value / 1024 ** 3).toFixed(1)} GB`
+}
+
+function inferCanonicalRemotePath(requested: string, entries: RemoteEntry[]) {
+  if (entries.length > 0 && (requested === '.' || requested === '~' || requested.startsWith('~/'))) {
+    const inferred = parentRemotePath(entries[0].path)
+    if (inferred && inferred !== '.') return inferred
+  }
+  return requested
+}
+
+function areTransfersEqual(left: SFTPTransfer[], right: SFTPTransfer[]) {
+  if (left.length !== right.length) return false
+  for (let index = 0; index < left.length; index++) {
+    const a = left[index]
+    const b = right[index]
+    if (
+      a.id !== b.id ||
+      a.status !== b.status ||
+      a.bytesDone !== b.bytesDone ||
+      a.totalBytes !== b.totalBytes ||
+      a.error !== b.error ||
+      a.name !== b.name ||
+      a.direction !== b.direction ||
+      a.mode !== b.mode
+    ) {
+      return false
+    }
+  }
+  return true
 }

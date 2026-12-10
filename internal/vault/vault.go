@@ -326,6 +326,69 @@ func (v *Vault) DisableQuickUnlock(ctx context.Context, profile string) error {
 	return err
 }
 
+type BatchItem struct {
+	RecordType string
+	ID         string
+	Value      any
+}
+
+func (v *Vault) PutBatch(ctx context.Context, items []BatchItem) (err error) {
+	if len(items) == 0 {
+		return nil
+	}
+	key, err := v.keyCopy()
+	if err != nil {
+		return err
+	}
+	defer wipe(key)
+
+	type prepared struct {
+		recordType string
+		id         string
+		nonce      []byte
+		ciphertext []byte
+	}
+	sealed := make([]prepared, 0, len(items))
+	for _, item := range items {
+		plain, marshalErr := json.Marshal(item.Value)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		aad := []byte("nyaterminal:record:v1:" + item.RecordType + ":" + item.ID)
+		nonce, ciphertext, sealErr := seal(key, plain, aad)
+		wipe(plain)
+		if sealErr != nil {
+			return sealErr
+		}
+		sealed = append(sealed, prepared{
+			recordType: item.RecordType,
+			id:         item.ID,
+			nonce:      nonce,
+			ciphertext: ciphertext,
+		})
+	}
+
+	tx, err := v.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer rollbackTx(tx, &err)
+	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, entry := range sealed {
+		if _, execErr := tx.ExecContext(ctx, `
+			INSERT INTO encrypted_records(id, record_type, nonce, ciphertext, updated_at)
+			VALUES(?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET record_type = excluded.record_type,
+			nonce = excluded.nonce, ciphertext = excluded.ciphertext,
+			updated_at = excluded.updated_at`,
+			entry.id, entry.recordType, entry.nonce, entry.ciphertext, updatedAt,
+		); execErr != nil {
+			return execErr
+		}
+	}
+	return tx.Commit()
+}
+
 func (v *Vault) Put(ctx context.Context, recordType, id string, value any) error {
 	key, err := v.keyCopy()
 	if err != nil {
