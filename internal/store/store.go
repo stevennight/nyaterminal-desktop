@@ -320,6 +320,11 @@ func (s *Store) Settings(ctx context.Context) (model.Settings, error) {
 }
 
 func (s *Store) PutSettings(ctx context.Context, value model.Settings) error {
+	switch strings.ToLower(strings.TrimSpace(value.UpdateChannel)) {
+	case "", "stable", "beta":
+	default:
+		return errors.New("invalid update channel")
+	}
 	value = model.NormalizeSettings(value)
 	if value.FontSize < 9 || value.FontSize > 40 ||
 		value.LockAfterMinutes < 0 || value.LockAfterMinutes > 24*60 {

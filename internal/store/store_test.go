@@ -310,6 +310,40 @@ func TestDefaultSettingsEnableAutoReconnect(t *testing.T) {
 	if !settings.AutoReconnect {
 		t.Fatal("auto reconnect should be enabled by default")
 	}
+	if settings.UpdateChannel != "" {
+		t.Fatalf("default update channel should be unset for smart default, got %q", settings.UpdateChannel)
+	}
+}
+
+func TestSettingsPersistAndValidateUpdateChannel(t *testing.T) {
+	ctx := context.Background()
+	v, err := vault.Open(filepath.Join(t.TempDir(), "vault.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeVaultOnCleanup(t, v)
+	if err := v.Initialize(ctx, "master password with enough entropy"); err != nil {
+		t.Fatal(err)
+	}
+	s := New(v)
+
+	settings := model.DefaultSettings()
+	settings.UpdateChannel = "BETA"
+	if err := s.PutSettings(ctx, settings); err != nil {
+		t.Fatalf("PutSettings(BETA) failed: %v", err)
+	}
+	loaded, err := s.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.UpdateChannel != "beta" {
+		t.Fatalf("loaded UpdateChannel = %q, want beta", loaded.UpdateChannel)
+	}
+
+	settings.UpdateChannel = "nightly"
+	if err := s.PutSettings(ctx, settings); err == nil {
+		t.Fatal("expected invalid update channel to be rejected")
+	}
 }
 
 func closeVaultOnCleanup(t *testing.T, v *vault.Vault) {

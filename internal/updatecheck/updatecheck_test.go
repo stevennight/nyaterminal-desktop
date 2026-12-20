@@ -34,9 +34,12 @@ func TestCheckFiltersDesktopReleases(t *testing.T) {
 		BaseURL:        server.URL,
 		Repository:     "acme/NyaTerminal",
 		CurrentVersion: "v0.2.0",
-	}).Check(context.Background())
+	}).Check(context.Background(), ChannelStable)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if result.Channel != ChannelStable {
+		t.Fatalf("channel = %q, want %q", result.Channel, ChannelStable)
 	}
 	if !result.UpdateAvailable {
 		t.Fatal("expected an update")
@@ -63,7 +66,7 @@ func TestCheckReportsNoUpdateForCurrentVersion(t *testing.T) {
 		BaseURL:        server.URL,
 		Repository:     "acme/NyaTerminal",
 		CurrentVersion: "v0.3.0",
-	}).Check(context.Background())
+	}).Check(context.Background(), ChannelStable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +120,9 @@ func TestParseVersionOutputAndHelperArgs(t *testing.T) {
 	}
 	if got, ok := parseVersionOutput("NyaTerminal v1.0.21"); !ok || got != "1.0.21" {
 		t.Fatalf("parseVersionOutput(v-prefixed) = (%q, %v), want (1.0.21, true)", got, ok)
+	}
+	if got, ok := parseVersionOutput("NyaTerminal 1.0.24-beta.2 built=2026-12-20T00:00:00Z"); !ok || got != "1.0.24-beta.2" {
+		t.Fatalf("parseVersionOutput(beta) = (%q, %v), want (1.0.24-beta.2, true)", got, ok)
 	}
 	if _, ok := parseVersionOutput("NyaTerminal 0.1.0-dev"); ok {
 		t.Fatal("accepted unstable dev version output")
@@ -244,5 +250,204 @@ func TestChecksumFileNamesRejectsPathsAndInvalidHashes(t *testing.T) {
 	names := checksumFileNames(checksums)
 	if len(names) != 1 || names[0] != "NyaTerminal_1.2.3_x64-setup.exe" {
 		t.Fatalf("checksum file names = %#v", names)
+	}
+}
+
+func TestDefaultChannelForVersion(t *testing.T) {
+	cases := []struct {
+		version string
+		want    Channel
+	}{
+		{"1.0.24", ChannelStable},
+		{"v1.0.24", ChannelStable},
+		{"1.0.24-beta.1", ChannelBeta},
+		{"v1.0.24-beta.10", ChannelBeta},
+		{"1.0.24-rc.1", ChannelBeta},
+		{"1.0.24-alpha.1", ChannelBeta},
+		{"0.1.0-dev", ChannelStable},
+		{"dev", ChannelStable},
+		{"", ChannelStable},
+	}
+	for _, tc := range cases {
+		if got := DefaultChannelForVersion(tc.version); got != tc.want {
+			t.Fatalf("DefaultChannelForVersion(%q) = %q, want %q", tc.version, got, tc.want)
+		}
+	}
+}
+
+func TestAutomaticUpdateSupportReasonAllowsPrereleaseAndRejectsDev(t *testing.T) {
+	if reason := automaticUpdateSupportReason("1.0.24-beta.1"); reason == "development-build" {
+		t.Fatalf("prerelease build should not be treated as development-build")
+	}
+	if reason := automaticUpdateSupportReason("v1.0.24-rc.2"); reason == "development-build" {
+		t.Fatalf("rc build should not be treated as development-build")
+	}
+	for _, devVersion := range []string{"0.1.0-dev", "dev", "invalid"} {
+		if reason := automaticUpdateSupportReason(devVersion); reason != "development-build" {
+			t.Fatalf("automaticUpdateSupportReason(%q) = %q, want development-build", devVersion, reason)
+		}
+	}
+}
+
+func TestCheckBetaChannelSelectsHighestSemVerAndSkipsDrafts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"tag_name":"v1.0.25-beta.1","name":"Draft Beta","html_url":"https://example.test/draft","draft":true,"prerelease":true,"published_at":"2026-01-06T00:00:00Z"},
+			{"tag_name":"v1.0.25-dev","name":"Dev","html_url":"https://example.test/dev","draft":false,"prerelease":true,"published_at":"2026-01-05T00:00:00Z"},
+			{"tag_name":"v1.0.24-beta.2","name":"Beta 2","html_url":"https://example.test/b2","draft":false,"prerelease":true,"published_at":"2026-01-02T00:00:00Z"},
+			{"tag_name":"v1.0.24-beta.10","name":"Beta 10","html_url":"https://example.test/b10","draft":false,"prerelease":true,"published_at":"2026-01-03T00:00:00Z"},
+			{"tag_name":"v1.0.23","name":"Stable 23","html_url":"https://example.test/s23","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z"}
+		]`))
+	}))
+	defer server.Close()
+
+	checker := Checker{
+		HTTPClient:     server.Client(),
+		BaseURL:        server.URL,
+		Repository:     "acme/NyaTerminal",
+		CurrentVersion: "1.0.24-beta.2",
+	}
+
+	// Smart default for 1.0.24-beta.2 should pick beta channel and find v1.0.24-beta.10.
+	betaResult, err := checker.Check(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if betaResult.Channel != ChannelBeta {
+		t.Fatalf("smart default channel = %q, want %q", betaResult.Channel, ChannelBeta)
+	}
+	if !betaResult.UpdateAvailable || betaResult.LatestVersion != "v1.0.24-beta.10" {
+		t.Fatalf("beta result = %#v, want v1.0.24-beta.10 available", betaResult)
+	}
+
+	// Stable channel should ignore prereleases and report v1.0.23 (not newer than 1.0.24-beta.2).
+	stableResult, err := checker.Check(context.Background(), ChannelStable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stableResult.Channel != ChannelStable {
+		t.Fatalf("stable channel = %q, want %q", stableResult.Channel, ChannelStable)
+	}
+	if stableResult.LatestVersion != "v1.0.23" || stableResult.UpdateAvailable {
+		t.Fatalf("stable result = %#v, want v1.0.23 with UpdateAvailable=false", stableResult)
+	}
+}
+
+func TestCheckBetaChannelPrefersNewerStableOverPrerelease(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"tag_name":"v1.0.24-beta.10","name":"Beta 10","html_url":"https://example.test/b10","draft":false,"prerelease":true,"published_at":"2026-01-03T00:00:00Z"},
+			{"tag_name":"v1.0.24","name":"Stable 24","html_url":"https://example.test/s24","draft":false,"prerelease":false,"published_at":"2026-01-04T00:00:00Z"}
+		]`))
+	}))
+	defer server.Close()
+
+	result, err := (Checker{
+		HTTPClient:     server.Client(),
+		BaseURL:        server.URL,
+		Repository:     "acme/NyaTerminal",
+		CurrentVersion: "1.0.24-beta.10",
+	}).Check(context.Background(), ChannelBeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.UpdateAvailable || result.LatestVersion != "v1.0.24" {
+		t.Fatalf("result = %#v, want v1.0.24 available", result)
+	}
+}
+
+func TestSelectInstallerForBetaFilenames(t *testing.T) {
+	assets := []githubReleaseAsset{
+		{Name: "NyaTerminal_1.0.24-beta.1_x64-setup.exe"},
+		{Name: "NyaTerminal_1.0.24-beta.1_macos_universal.dmg"},
+		{Name: "SHA256SUMS"},
+	}
+	win, ok := selectInstallerForPlatform(assets, "windows", "amd64")
+	if !ok || win.Name != "NyaTerminal_1.0.24-beta.1_x64-setup.exe" {
+		t.Fatalf("windows beta installer = %q, %v", win.Name, ok)
+	}
+	mac, ok := selectInstallerForPlatform(assets, "darwin", "arm64")
+	if !ok || mac.Name != "NyaTerminal_1.0.24-beta.1_macos_universal.dmg" {
+		t.Fatalf("darwin beta installer = %q, %v", mac.Name, ok)
+	}
+}
+
+func TestResolveInstallPlanBetaAndStableValidation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{
+				"tag_name":"v1.0.24-beta.2",
+				"name":"Beta 2",
+				"html_url":"https://github.com/acme/NyaTerminal/releases/tag/v1.0.24-beta.2",
+				"draft":false,
+				"prerelease":true,
+				"assets":[
+					{"name":"NyaTerminal_1.0.24-beta.2_macos_universal.dmg","browser_download_url":"https://github.com/acme/NyaTerminal/releases/download/v1.0.24-beta.2/NyaTerminal_1.0.24-beta.2_macos_universal.dmg","size":1024},
+					{"name":"NyaTerminal_1.0.24-beta.2_x64-setup.exe","browser_download_url":"https://github.com/acme/NyaTerminal/releases/download/v1.0.24-beta.2/NyaTerminal_1.0.24-beta.2_x64-setup.exe","size":2048},
+					{"name":"SHA256SUMS","browser_download_url":"https://github.com/acme/NyaTerminal/releases/download/v1.0.24-beta.2/SHA256SUMS","size":128}
+				]
+			},
+			{
+				"tag_name":"v1.0.23",
+				"name":"Stable 23",
+				"html_url":"https://github.com/acme/NyaTerminal/releases/tag/v1.0.23",
+				"draft":false,
+				"prerelease":false,
+				"assets":[
+					{"name":"NyaTerminal_1.0.23_macos_universal.dmg","browser_download_url":"https://github.com/acme/NyaTerminal/releases/download/v1.0.23/NyaTerminal_1.0.23_macos_universal.dmg","size":1024},
+					{"name":"SHA256SUMS","browser_download_url":"https://github.com/acme/NyaTerminal/releases/download/v1.0.23/SHA256SUMS","size":128}
+				]
+			}
+		]`))
+	}))
+	defer server.Close()
+
+	checker := Checker{
+		HTTPClient:     server.Client(),
+		BaseURL:        server.URL,
+		Repository:     "acme/NyaTerminal",
+		CurrentVersion: "1.0.24-beta.1",
+	}
+
+	// Valid beta upgrade on beta channel (macOS & Windows).
+	plan, err := checker.resolveInstallPlan(context.Background(), "v1.0.24-beta.2", ChannelBeta, "darwin", "arm64")
+	if err != nil {
+		t.Fatalf("resolveInstallPlan(beta/darwin) failed: %v", err)
+	}
+	if plan.RequestedVersion != "1.0.24-beta.2" || plan.Installer.Name != "NyaTerminal_1.0.24-beta.2_macos_universal.dmg" {
+		t.Fatalf("unexpected darwin beta install plan: %#v", plan)
+	}
+	winPlan, err := checker.resolveInstallPlan(context.Background(), "v1.0.24-beta.2", ChannelBeta, "windows", "amd64")
+	if err != nil {
+		t.Fatalf("resolveInstallPlan(beta/windows) failed: %v", err)
+	}
+	if winPlan.Installer.Name != "NyaTerminal_1.0.24-beta.2_x64-setup.exe" {
+		t.Fatalf("unexpected windows beta install plan: %#v", winPlan)
+	}
+
+	// Reject requesting a beta prerelease on the stable channel.
+	if _, err := checker.resolveInstallPlan(context.Background(), "v1.0.24-beta.2", ChannelStable, "darwin", "arm64"); err == nil {
+		t.Fatal("expected stable channel to reject prerelease requested version")
+	}
+
+	// Reject stale beta version that is not the latest beta release.
+	if _, err := checker.resolveInstallPlan(context.Background(), "v1.0.24-beta.3", ChannelBeta, "darwin", "arm64"); err == nil {
+		t.Fatal("expected mismatching beta version to be rejected")
+	}
+
+	// Reject non-newer version.
+	if _, err := checker.resolveInstallPlan(context.Background(), "v1.0.24-beta.1", ChannelBeta, "darwin", "arm64"); err == nil {
+		t.Fatal("expected non-newer version to be rejected")
+	}
+
+	// Reject invalid channel in Check and DownloadAndInstall.
+	if _, err := checker.Check(context.Background(), Channel("nightly")); err == nil {
+		t.Fatal("expected invalid channel to be rejected in Check")
+	}
+	if err := checker.DownloadAndInstall(context.Background(), "v1.0.24-beta.2", Channel("nightly")); err == nil {
+		t.Fatal("expected invalid channel to be rejected in DownloadAndInstall")
 	}
 }

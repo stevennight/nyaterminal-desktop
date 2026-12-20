@@ -79,7 +79,7 @@ func parseVersionOutput(output string) (string, bool) {
 	if len(fields) < 2 {
 		return "", false
 	}
-	return canonicalStableVersion(fields[1])
+	return canonicalVersion(fields[1])
 }
 
 func isRegularFile(path string) bool {

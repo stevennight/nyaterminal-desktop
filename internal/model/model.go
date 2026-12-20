@@ -122,6 +122,7 @@ type Settings struct {
 	SyncCommandHistory    bool                `json:"syncCommandHistory"`
 	SyncSecretsByDefault  bool                `json:"syncSecretsByDefault"`
 	SensitiveCommandRules []string            `json:"sensitiveCommandRules"`
+	UpdateChannel         string              `json:"updateChannel,omitempty"`
 }
 
 type RecordEnvelope struct {
@@ -190,6 +191,14 @@ func NormalizeSettings(value Settings) Settings {
 	}
 	if value.FontSize <= 0 {
 		value.FontSize = defaults.FontSize
+	}
+	switch strings.ToLower(strings.TrimSpace(value.UpdateChannel)) {
+	case "stable":
+		value.UpdateChannel = "stable"
+	case "beta":
+		value.UpdateChannel = "beta"
+	default:
+		value.UpdateChannel = ""
 	}
 	value.TerminalThemeColors = normalizeTerminalThemeColors(value.TerminalThemeColors, defaults.TerminalThemeColors)
 	return value

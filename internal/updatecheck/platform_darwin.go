@@ -232,7 +232,7 @@ func verifyInstalledVersion(ctx context.Context, binaryPath, wantVersion string)
 	if !ok {
 		return fmt.Errorf("unexpected version output %q", strings.TrimSpace(string(out)))
 	}
-	want, ok := canonicalStableVersion(wantVersion)
+	want, ok := canonicalVersion(wantVersion)
 	if !ok || got != want {
 		return fmt.Errorf("installed version is %s, expected %s", got, wantVersion)
 	}

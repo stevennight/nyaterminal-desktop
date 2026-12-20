@@ -66,6 +66,8 @@ export type Credential = {
   passphrase?: string
 }
 
+export type UpdateChannel = 'stable' | 'beta'
+
 export type Settings = {
   theme: string
   fontFamily: string
@@ -78,6 +80,7 @@ export type Settings = {
   syncCommandHistory: boolean
   syncSecretsByDefault: boolean
   sensitiveCommandRules: string[]
+  updateChannel?: '' | UpdateChannel
 }
 
 export type TerminalThemeColors = {
@@ -134,6 +137,7 @@ export type BuildInfo = {
 
 export type UpdateCheckResult = {
   repository: string
+  channel: UpdateChannel
   currentVersion: string
   latestVersion?: string
   updateAvailable: boolean

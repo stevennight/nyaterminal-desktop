@@ -1,13 +1,14 @@
 import type {
   Bootstrap, BuildInfo, CommandHistory, Connection, Credential, Group,
-  RDPLaunch, RemoteEntry, Settings, SFTPTransfer, Tag, TerminalStart, UpdateCheckResult
+  RDPLaunch, RemoteEntry, Settings, SFTPTransfer, Tag, TerminalStart, UpdateChannel, UpdateCheckResult
 } from './types'
 
 type Backend = {
   BuildInfo(): Promise<BuildInfo>
   OpenNewWindow(): Promise<void>
-  CheckForUpdates(): Promise<UpdateCheckResult>
-  DownloadAndInstallUpdate(requestedVersion: string): Promise<void>
+  CheckForUpdates(channel?: string): Promise<UpdateCheckResult>
+  DownloadAndInstallUpdate(requestedVersion: string, channel?: string): Promise<void>
+  SetUpdateChannel(channel: UpdateChannel): Promise<void>
   Bootstrap(): Promise<Bootstrap>
   InitializeVault(password: string): Promise<void>
   Unlock(password: string): Promise<void>

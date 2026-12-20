@@ -29,10 +29,23 @@ const (
 	maxInstallerBytes       = 256 * 1024 * 1024
 )
 
-var stableVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+type Channel string
+
+const (
+	ChannelStable Channel = "stable"
+	ChannelBeta   Channel = "beta"
+)
+
+var (
+	stableVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+	semverVersionPattern = regexp.MustCompile(
+		`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$`,
+	)
+)
 
 type Result struct {
 	Repository       string     `json:"repository"`
+	Channel          Channel    `json:"channel"`
 	CurrentVersion   string     `json:"currentVersion"`
 	LatestVersion    string     `json:"latestVersion,omitempty"`
 	UpdateAvailable  bool       `json:"updateAvailable"`
@@ -50,6 +63,14 @@ type Checker struct {
 	BaseURL        string
 	Repository     string
 	CurrentVersion string
+	Channel        Channel
+}
+
+type installPlan struct {
+	RequestedVersion string
+	Release          githubRelease
+	Installer        githubReleaseAsset
+	Checksums        githubReleaseAsset
 }
 
 type githubReleaseAsset struct {
@@ -69,16 +90,57 @@ type githubRelease struct {
 	Assets      []githubReleaseAsset `json:"assets"`
 }
 
+func ParseChannel(value string) (Channel, bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case string(ChannelStable):
+		return ChannelStable, true
+	case string(ChannelBeta):
+		return ChannelBeta, true
+	default:
+		return "", false
+	}
+}
+
+func DefaultChannelForVersion(currentVersion string) Channel {
+	canonical, ok := canonicalVersion(currentVersion)
+	if !ok {
+		return ChannelStable
+	}
+	if strings.Contains(canonical, "-") {
+		return ChannelBeta
+	}
+	return ChannelStable
+}
+
 func DefaultChecker() Checker {
 	return Checker{
 		HTTPClient:     &http.Client{Timeout: 10 * time.Minute},
 		BaseURL:        defaultBaseURL,
 		Repository:     version.UpdateRepository,
 		CurrentVersion: version.Version,
+		Channel:        DefaultChannelForVersion(version.Version),
 	}
 }
 
-func (c Checker) Check(ctx context.Context) (result Result, err error) {
+func (c Checker) resolveChannel(requested Channel) (Channel, error) {
+	if strings.TrimSpace(string(requested)) != "" {
+		parsed, ok := ParseChannel(string(requested))
+		if !ok {
+			return "", fmt.Errorf("invalid update channel %q", requested)
+		}
+		return parsed, nil
+	}
+	if strings.TrimSpace(string(c.Channel)) != "" {
+		parsed, ok := ParseChannel(string(c.Channel))
+		if !ok {
+			return "", fmt.Errorf("invalid update channel %q", c.Channel)
+		}
+		return parsed, nil
+	}
+	return DefaultChannelForVersion(c.CurrentVersion), nil
+}
+
+func (c Checker) Check(ctx context.Context, channel Channel) (result Result, err error) {
 	repository := strings.TrimSpace(c.Repository)
 	currentVersion := strings.TrimSpace(c.CurrentVersion)
 	result = Result{
@@ -86,11 +148,16 @@ func (c Checker) Check(ctx context.Context) (result Result, err error) {
 		CurrentVersion: currentVersion,
 		CheckedAt:      time.Now().UTC(),
 	}
+	activeChannel, err := c.resolveChannel(channel)
+	if err != nil {
+		return result, err
+	}
+	result.Channel = activeChannel
 	if err := validateRepository(repository); err != nil {
 		return result, err
 	}
 
-	latest, ok, err := c.latestRelease(ctx, false)
+	latest, ok, err := c.latestRelease(ctx, activeChannel, false)
 	if err != nil {
 		return result, err
 	}
@@ -116,52 +183,26 @@ func (c Checker) Check(ctx context.Context) (result Result, err error) {
 	return result, nil
 }
 
-func (c Checker) DownloadAndInstall(ctx context.Context, requestedVersion string) error {
+func (c Checker) DownloadAndInstall(ctx context.Context, requestedVersion string, channel Channel) error {
 	if reason := automaticUpdateSupportReason(c.CurrentVersion); reason != "" {
 		return autoUpdateSupportError(reason)
 	}
-	requested, ok := canonicalStableVersion(requestedVersion)
-	if !ok {
-		return errors.New("the requested update version is not a stable semantic version")
-	}
-	current, ok := canonicalStableVersion(c.CurrentVersion)
-	if !ok || version.Compare(current, requested) >= 0 {
-		return errors.New("the requested update is not newer than the installed version")
-	}
-	if err := validateRepository(c.Repository); err != nil {
-		return err
-	}
-
-	latest, ok, err := c.latestRelease(ctx, true)
+	activeChannel, err := c.resolveChannel(channel)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return errors.New("no stable desktop release is available")
-	}
-	latestVersion, ok := canonicalStableVersion(latest.TagName)
-	if !ok || latestVersion != requested {
-		return errors.New("the selected update is no longer the latest stable release; check again before installing")
-	}
-
-	installer, checksums, err := releaseInstallerAssets(latest)
+	plan, err := c.resolveInstallPlan(ctx, requestedVersion, activeChannel, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		return err
 	}
-	if err := validateReleaseAsset(c.Repository, latest.TagName, installer, maxInstallerBytes); err != nil {
-		return err
-	}
-	if err := validateReleaseAsset(c.Repository, latest.TagName, checksums, maxChecksumBytes); err != nil {
-		return err
-	}
 
-	checksumBytes, err := c.downloadBytes(ctx, checksums.BrowserDownloadURL, maxChecksumBytes, "release checksums")
+	checksumBytes, err := c.downloadBytes(ctx, plan.Checksums.BrowserDownloadURL, maxChecksumBytes, "release checksums")
 	if err != nil {
 		return err
 	}
-	expectedChecksum, ok := checksumForFile(string(checksumBytes), installer.Name)
+	expectedChecksum, ok := checksumForFile(string(checksumBytes), plan.Installer.Name)
 	if !ok {
-		return fmt.Errorf("the release checksum file has no SHA-256 entry for %s", installer.Name)
+		return fmt.Errorf("the release checksum file has no SHA-256 entry for %s", plan.Installer.Name)
 	}
 
 	cacheDir, err := os.UserCacheDir()
@@ -169,21 +210,82 @@ func (c Checker) DownloadAndInstall(ctx context.Context, requestedVersion string
 		return fmt.Errorf("find the update download folder: %w", err)
 	}
 	updateDir := filepath.Join(cacheDir, "NyaTerminal", "updates")
-	installerPath, err := c.downloadInstaller(ctx, installer, expectedChecksum, updateDir, requested)
+	installerPath, err := c.downloadInstaller(ctx, plan.Installer, expectedChecksum, updateDir, plan.RequestedVersion)
 	if err != nil {
 		return err
 	}
-	if err := launchInstaller(installerPath, requested); err != nil {
+	if err := launchInstaller(installerPath, plan.RequestedVersion); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (c Checker) latestRelease(ctx context.Context, requireFallbackAssets bool) (githubRelease, bool, error) {
+func (c Checker) resolveInstallPlan(
+	ctx context.Context,
+	requestedVersion string,
+	channel Channel,
+	goos string,
+	architecture string,
+) (installPlan, error) {
+	requested, ok := canonicalChannelVersion(requestedVersion, channel)
+	if !ok {
+		if channel == ChannelStable {
+			return installPlan{}, errors.New("the requested update version is not a stable semantic version")
+		}
+		return installPlan{}, errors.New("the requested update version is not a valid semantic version")
+	}
+	current, ok := canonicalVersion(c.CurrentVersion)
+	if !ok || version.Compare(current, requested) >= 0 {
+		return installPlan{}, errors.New("the requested update is not newer than the installed version")
+	}
+	if err := validateRepository(c.Repository); err != nil {
+		return installPlan{}, err
+	}
+
+	latest, ok, err := c.latestRelease(ctx, channel, true)
+	if err != nil {
+		return installPlan{}, err
+	}
+	if !ok {
+		if channel == ChannelBeta {
+			return installPlan{}, errors.New("no beta desktop release is available")
+		}
+		return installPlan{}, errors.New("no stable desktop release is available")
+	}
+	latestVersion, ok := canonicalChannelVersion(latest.TagName, channel)
+	if !ok || latestVersion != requested {
+		if channel == ChannelBeta {
+			return installPlan{}, errors.New("the selected update is no longer the latest beta release; check again before installing")
+		}
+		return installPlan{}, errors.New("the selected update is no longer the latest stable release; check again before installing")
+	}
+
+	installer, checksums, err := releaseInstallerAssetsForPlatform(latest, goos, architecture)
+	if err != nil {
+		return installPlan{}, err
+	}
+	if err := validateReleaseAsset(c.Repository, latest.TagName, installer, maxInstallerBytes); err != nil {
+		return installPlan{}, err
+	}
+	if err := validateReleaseAsset(c.Repository, latest.TagName, checksums, maxChecksumBytes); err != nil {
+		return installPlan{}, err
+	}
+	return installPlan{
+		RequestedVersion: requested,
+		Release:          latest,
+		Installer:        installer,
+		Checksums:        checksums,
+	}, nil
+}
+
+func (c Checker) latestRelease(ctx context.Context, channel Channel, requireFallbackAssets bool) (githubRelease, bool, error) {
 	releases, apiErr := c.fetchReleases(ctx)
 	if apiErr == nil {
-		latest, ok := latestDesktopRelease(releases)
+		latest, ok := latestDesktopRelease(releases, channel)
 		return latest, ok, nil
+	}
+	if channel == ChannelBeta {
+		return githubRelease{}, false, fmt.Errorf("could not determine the latest beta release; GitHub API: %w", apiErr)
 	}
 
 	latest, webErr := c.fetchLatestReleaseFromWeb(ctx)
@@ -409,14 +511,17 @@ func baseURL(value string) string {
 	return strings.TrimRight(strings.TrimSpace(value), "/")
 }
 
-func latestDesktopRelease(releases []githubRelease) (githubRelease, bool) {
+func latestDesktopRelease(releases []githubRelease, channel Channel) (githubRelease, bool) {
 	var latest githubRelease
 	var found bool
 	for _, release := range releases {
-		if release.Draft || release.Prerelease {
+		if release.Draft {
 			continue
 		}
-		if _, ok := stableReleaseTagVersion(release.TagName); !ok {
+		if channel == ChannelStable && release.Prerelease {
+			continue
+		}
+		if _, ok := releaseTagVersion(release.TagName, channel); !ok {
 			continue
 		}
 		if !found || version.Compare(latest.TagName, release.TagName) < 0 {
@@ -454,7 +559,11 @@ func releaseFromWebURL(repository string, releaseURL *url.URL) (githubRelease, e
 }
 
 func releaseInstallerAssets(release githubRelease) (githubReleaseAsset, githubReleaseAsset, error) {
-	installer, ok := selectInstallerForPlatform(release.Assets, runtime.GOOS, runtime.GOARCH)
+	return releaseInstallerAssetsForPlatform(release, runtime.GOOS, runtime.GOARCH)
+}
+
+func releaseInstallerAssetsForPlatform(release githubRelease, goos, architecture string) (githubReleaseAsset, githubReleaseAsset, error) {
+	installer, ok := selectInstallerForPlatform(release.Assets, goos, architecture)
 	if !ok {
 		return githubReleaseAsset{}, githubReleaseAsset{}, errors.New("the latest release has no compatible installer for this platform")
 	}
@@ -577,6 +686,34 @@ func canonicalStableVersion(value string) (string, bool) {
 	return value, true
 }
 
+func canonicalVersion(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	value = strings.TrimPrefix(value, releasePrefix)
+	if !semverVersionPattern.MatchString(value) {
+		return "", false
+	}
+	if isDevPrerelease(value) {
+		return "", false
+	}
+	return value, true
+}
+
+func canonicalChannelVersion(value string, channel Channel) (string, bool) {
+	if channel == ChannelBeta {
+		return canonicalVersion(value)
+	}
+	return canonicalStableVersion(value)
+}
+
+func isDevPrerelease(canonical string) bool {
+	_, pre, ok := strings.Cut(canonical, "-")
+	if !ok {
+		return false
+	}
+	first, _, _ := strings.Cut(pre, ".")
+	return strings.EqualFold(first, "dev")
+}
+
 func stableReleaseTagVersion(value string) (string, bool) {
 	value = strings.TrimSpace(value)
 	if !strings.HasPrefix(value, releasePrefix) {
@@ -585,8 +722,16 @@ func stableReleaseTagVersion(value string) (string, bool) {
 	return canonicalStableVersion(value)
 }
 
+func releaseTagVersion(value string, channel Channel) (string, bool) {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, releasePrefix) {
+		return "", false
+	}
+	return canonicalChannelVersion(value, channel)
+}
+
 func automaticUpdateSupportReason(currentVersion string) string {
-	if _, ok := canonicalStableVersion(currentVersion); !ok {
+	if _, ok := canonicalVersion(currentVersion); !ok {
 		return "development-build"
 	}
 	return platformAutomaticUpdateSupportReason()

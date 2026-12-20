@@ -1112,6 +1112,40 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent, #62d9ca)
   background: color-mix(in srgb, #f2b84b 14%, transparent);
   color: #f2b84b;
 }
+.setting-channel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.setting-channel-row > div:first-child {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.setting-channel-row small {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+.setting-channel-row span {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.update-channel-picker {
+  flex: 0 0 auto;
+  min-width: 184px;
+}
+.update-channel-picker button {
+  padding: 7px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
 .setting-about-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -93,20 +93,53 @@ func (a *App) BuildInfo() version.BuildInfo {
 	return version.Info()
 }
 
-func (a *App) CheckForUpdates() (updatecheck.Result, error) {
+func (a *App) CheckForUpdates(channel string) (updatecheck.Result, error) {
 	ctx, cancel := context.WithTimeout(a.context(), 20*time.Second)
 	defer cancel()
-	return updatecheck.DefaultChecker().Check(ctx)
+	return updatecheck.DefaultChecker().Check(ctx, a.resolveUpdateChannel(channel))
 }
 
-func (a *App) DownloadAndInstallUpdate(requestedVersion string) error {
+func (a *App) DownloadAndInstallUpdate(requestedVersion, channel string) error {
 	ctx, cancel := context.WithTimeout(a.context(), 15*time.Minute)
 	defer cancel()
-	if err := updatecheck.DefaultChecker().DownloadAndInstall(ctx, requestedVersion); err != nil {
+	if err := updatecheck.DefaultChecker().DownloadAndInstall(ctx, requestedVersion, a.resolveUpdateChannel(channel)); err != nil {
 		return err
 	}
 	runtime.Quit(a.context())
 	return nil
+}
+
+func (a *App) SetUpdateChannel(channel string) error {
+	parsed, ok := updatecheck.ParseChannel(channel)
+	if !ok {
+		return errors.New("invalid update channel")
+	}
+	if err := a.ready(); err != nil {
+		return err
+	}
+	ctx := a.context()
+	settings, err := a.store.Settings(ctx)
+	if err != nil {
+		return err
+	}
+	settings.UpdateChannel = string(parsed)
+	if err := a.store.PutSettings(ctx, settings); err != nil {
+		return err
+	}
+	a.triggerSyncSoon()
+	return nil
+}
+
+func (a *App) resolveUpdateChannel(requested string) updatecheck.Channel {
+	if strings.TrimSpace(requested) != "" {
+		return updatecheck.Channel(requested)
+	}
+	if a.store != nil {
+		if settings, err := a.store.Settings(a.context()); err == nil && settings.UpdateChannel != "" {
+			return updatecheck.Channel(settings.UpdateChannel)
+		}
+	}
+	return ""
 }
 
 // OpenNewWindow starts an explicitly requested secondary application window.

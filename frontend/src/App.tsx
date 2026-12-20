@@ -29,9 +29,12 @@ import {
   TERMINAL_THEME_GROUPS, TERMINAL_THEME_PRESETS, cloneTerminalThemeColors,
   resolveTerminalThemeColors, terminalChromeVariables,
 } from './terminalThemes'
+import {
+  UPDATE_CHANNEL_LABELS, normalizeUpdateChannel, resolveUpdateChannel,
+} from './updateChannel'
 import type {
   AccountSummary, Bootstrap, BuildInfo, CommandHistory, Connection, Credential, Group, InteractiveChallenge,
-  PendingHostKey, Settings, SyncSummary, Tag, TerminalThemeColors, UpdateCheckResult
+  PendingHostKey, Settings, SyncSummary, Tag, TerminalThemeColors, UpdateChannel, UpdateCheckResult
 } from './types'
 
 type SessionTab = {
@@ -97,6 +100,7 @@ type ContextMenuState = {
 }
 
 const THEME_STORAGE_KEY = 'nyaterminal.theme'
+const UPDATE_CHANNEL_STORAGE_KEY = 'nyaterminal.updateChannel'
 const CONNECTION_SORT_STORAGE_KEY = 'nyaterminal.connectionSortMode'
 const TAB_SORT_STORAGE_KEY = 'nyaterminal.tabSortMode'
 const SIDEBAR_WIDTH_STORAGE_KEY = 'nyaterminal.sidebarWidth'
@@ -199,6 +203,15 @@ function getPreferredTheme(): ThemeName {
     // Ignore storage failures and fall back to system preference.
   }
   return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+}
+
+function getPreferredUpdateChannel(): UpdateChannel | '' {
+  if (typeof window === 'undefined') return ''
+  try {
+    return normalizeUpdateChannel(window.localStorage.getItem(UPDATE_CHANNEL_STORAGE_KEY) ?? undefined)
+  } catch {
+    return ''
+  }
 }
 
 function getPreferredConnectionSortMode(): ConnectionSortMode {
@@ -366,6 +379,7 @@ function localizeError(value: unknown) {
     ['connect SSH agent:', '连接 SSH Agent 失败：'],
     ['unable to authenticate', 'SSH 认证失败。'],
     ['invalid credentials', '账号或密码不正确。'],
+    ['invalid update channel', '无效的更新通道。'],
   ]
 
   const serverMatch = message.match(/^sync server returned (\d+): (.+)$/i)
@@ -572,11 +586,14 @@ export function App() {
   const [syncBusy, setSyncBusy] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState>()
   const [buildInfo, setBuildInfo] = useState<BuildInfo>()
+  const [updateChannelPreference, setUpdateChannelPreference] = useState<UpdateChannel | ''>(() => getPreferredUpdateChannel())
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult>()
   const [updateCheckBusy, setUpdateCheckBusy] = useState(false)
   const [updateInstallBusy, setUpdateInstallBusy] = useState(false)
   const [updateNoticeDismissed, setUpdateNoticeDismissed] = useState(false)
   const activityTimer = useRef<number | undefined>(undefined)
+  const updateCheckSeqRef = useRef(0)
+  const initialUpdateCheckStartedRef = useRef(false)
   const sessionsRef = useRef<SessionTab[]>([])
   const vaultLockedRef = useRef(false)
   const closedTabsRef = useRef(new Set<string>())
@@ -612,27 +629,50 @@ export function App() {
       setError(localizeError(value))
     }
   }, [])
-  const checkForUpdates = useCallback(async () => {
+  const effectiveBuildInfo = useMemo(() => mergedBuildInfo(buildInfo), [buildInfo])
+  const effectiveUpdateChannel = useMemo(
+    () => resolveUpdateChannel(updateChannelPreference, effectiveBuildInfo.version),
+    [updateChannelPreference, effectiveBuildInfo.version]
+  )
+  const checkForUpdates = useCallback(async (channelOverride?: UpdateChannel) => {
+    const seq = ++updateCheckSeqRef.current
     setUpdateCheckBusy(true)
     try {
-      const result = await api.CheckForUpdates()
-      setUpdateCheck(result)
-      if (result.updateAvailable) setUpdateNoticeDismissed(false)
+      const targetChannel = channelOverride ?? effectiveUpdateChannel
+      const result = await api.CheckForUpdates(targetChannel)
+      if (seq === updateCheckSeqRef.current) {
+        setUpdateCheck(result)
+        if (result.updateAvailable) setUpdateNoticeDismissed(false)
+      }
       return result
     } finally {
-      setUpdateCheckBusy(false)
+      if (seq === updateCheckSeqRef.current) {
+        setUpdateCheckBusy(false)
+      }
     }
-  }, [])
-  const downloadAndInstallUpdate = useCallback(async (requestedVersion: string) => {
+  }, [effectiveUpdateChannel])
+  const selectUpdateChannel = useCallback(async (channel: UpdateChannel) => {
+    await api.SetUpdateChannel(channel)
+    setUpdateChannelPreference(channel)
+    try {
+      window.localStorage.setItem(UPDATE_CHANNEL_STORAGE_KEY, channel)
+    } catch {
+      // Ignore storage failures; the channel is already persisted in the vault.
+    }
+    setUpdateCheck(undefined)
+    setUpdateNoticeDismissed(false)
+    return checkForUpdates(channel)
+  }, [checkForUpdates])
+  const downloadAndInstallUpdate = useCallback(async (requestedVersion: string, channelOverride?: UpdateChannel) => {
     if (updateInstallBusy) return
     setUpdateInstallBusy(true)
     try {
-      await api.DownloadAndInstallUpdate(requestedVersion)
+      const targetChannel = channelOverride ?? updateCheck?.channel ?? effectiveUpdateChannel
+      await api.DownloadAndInstallUpdate(requestedVersion, targetChannel)
     } finally {
       setUpdateInstallBusy(false)
     }
-  }, [updateInstallBusy])
-  const effectiveBuildInfo = useMemo(() => mergedBuildInfo(buildInfo), [buildInfo])
+  }, [effectiveUpdateChannel, updateCheck?.channel, updateInstallBusy])
 
   useEffect(() => { void reload() }, [reload])
 
@@ -647,9 +687,27 @@ export function App() {
         if (!cancelled) setBuildInfo(value)
       })
       .catch(() => undefined)
-    void checkForUpdates().catch(() => undefined)
+    if (!initialUpdateCheckStartedRef.current) {
+      initialUpdateCheckStartedRef.current = true
+      const seq = ++updateCheckSeqRef.current
+      const initialChannel = getPreferredUpdateChannel()
+      setUpdateCheckBusy(true)
+      void api.CheckForUpdates(initialChannel)
+        .then(result => {
+          if (!cancelled && seq === updateCheckSeqRef.current) {
+            setUpdateCheck(result)
+            if (result.updateAvailable) setUpdateNoticeDismissed(false)
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (!cancelled && seq === updateCheckSeqRef.current) {
+            setUpdateCheckBusy(false)
+          }
+        })
+    }
     return () => { cancelled = true }
-  }, [checkForUpdates])
+  }, [])
 
   useEffect(() => {
     sessionsRef.current = sessions
@@ -687,6 +745,23 @@ export function App() {
       // Ignore storage failures; the in-memory theme still updates.
     }
   }, [bootstrap?.settings?.theme])
+
+  useEffect(() => {
+    const savedChannel = normalizeUpdateChannel(bootstrap?.settings?.updateChannel)
+    if (!savedChannel) return
+    setUpdateChannelPreference(savedChannel)
+    try {
+      window.localStorage.setItem(UPDATE_CHANNEL_STORAGE_KEY, savedChannel)
+    } catch {
+      // Ignore storage failures; the in-memory channel still updates.
+    }
+  }, [bootstrap?.settings?.updateChannel])
+
+  useEffect(() => {
+    if (!updateCheck || updateCheckBusy) return
+    if (updateCheck.channel === effectiveUpdateChannel) return
+    void checkForUpdates(effectiveUpdateChannel).catch(() => undefined)
+  }, [checkForUpdates, effectiveUpdateChannel, updateCheck, updateCheckBusy])
 
   useEffect(() => {
     if (!bootstrap || bootstrap.vault.locked) return
@@ -1509,11 +1584,11 @@ export function App() {
             <Info size={18} />
             <div>
               <strong>发现 NyaTerminal {updateCheck.latestVersion}</strong>
-              <small>当前版本 {effectiveBuildInfo.version}</small>
+              <small>当前版本 {effectiveBuildInfo.version} · {UPDATE_CHANNEL_LABELS[updateCheck.channel]}</small>
             </div>
             {updateCheck.canAutoUpdate && updateCheck.latestVersion ? (
               <button className="secondary" type="button" disabled={updateInstallBusy}
-                onClick={() => void downloadAndInstallUpdate(updateCheck.latestVersion as string)
+                onClick={() => void downloadAndInstallUpdate(updateCheck.latestVersion as string, updateCheck.channel)
                   .catch(reason => setError(localizeError(reason)))}>
                 <Download size={14} />{updateInstallBusy ? '下载中…' : '下载并安装'}
               </button>
@@ -1645,11 +1720,14 @@ export function App() {
         initialSection={settingsInitialSection}
         connections={bootstrap.connections ?? []}
         buildInfo={effectiveBuildInfo}
+        updateChannel={effectiveUpdateChannel}
+        updateChannelPreference={updateChannelPreference}
         updateCheck={updateCheck}
         updateCheckBusy={updateCheckBusy}
         updateInstallBusy={updateInstallBusy}
         syncBusy={syncBusy}
         onSyncBusyChange={setSyncBusy}
+        onSelectUpdateChannel={selectUpdateChannel}
         onCheckForUpdates={checkForUpdates}
         onInstallUpdate={downloadAndInstallUpdate}
         onOpenRelease={openExternalURL}
@@ -2506,23 +2584,28 @@ function TagEditor({ initial, onClose, onSaved }: {
 }
 
 function SettingsDialog({
-  value, vault, syncSummary, account, initialSection, connections, buildInfo, updateCheck, updateCheckBusy,
-  updateInstallBusy, syncBusy, onSyncBusyChange, onCheckForUpdates, onInstallUpdate,
+  value, vault, syncSummary, account, initialSection, connections, buildInfo,
+  updateChannel, updateChannelPreference, updateCheck, updateCheckBusy,
+  updateInstallBusy, syncBusy, onSyncBusyChange, onSelectUpdateChannel, onCheckForUpdates, onInstallUpdate,
   onOpenRelease, onClose, onSaved, onReload
 }: {
   value: Settings; vault: Bootstrap['vault']; syncSummary?: SyncSummary; account?: AccountSummary
   initialSection?: SettingsSectionId; connections: Connection[]
-  buildInfo: BuildInfo; updateCheck?: UpdateCheckResult; updateCheckBusy: boolean
+  buildInfo: BuildInfo; updateChannel: UpdateChannel; updateChannelPreference: UpdateChannel | ''
+  updateCheck?: UpdateCheckResult; updateCheckBusy: boolean
   updateInstallBusy: boolean
   syncBusy: boolean; onSyncBusyChange: (value: boolean) => void
-  onCheckForUpdates: () => Promise<UpdateCheckResult>; onOpenRelease: (url: string | undefined) => void
-  onInstallUpdate: (requestedVersion: string) => Promise<void>
+  onSelectUpdateChannel: (channel: UpdateChannel) => Promise<UpdateCheckResult>
+  onCheckForUpdates: (channel?: UpdateChannel) => Promise<UpdateCheckResult>
+  onOpenRelease: (url: string | undefined) => void
+  onInstallUpdate: (requestedVersion: string, channel?: UpdateChannel) => Promise<void>
   onClose: () => void; onSaved: () => Promise<void>; onReload: () => Promise<void>
 }) {
   const [next, setNext] = useState<Settings>(() => ({
     ...value,
     terminalThemeColors: cloneTerminalThemeColors(resolveTerminalThemeColors(value)),
   }))
+  const [updateChannelBusy, setUpdateChannelBusy] = useState(false)
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(syncSummary?.autoSyncEnabled ?? true)
   const [quickUnlock, setQuickUnlock] = useState(vault.quickUnlock)
   const [notice, setNotice] = useState<{ title: string; message: string }>()
@@ -2601,9 +2684,21 @@ function SettingsDialog({
   ] satisfies ReadonlyArray<{ id: SettingsSectionId; label: string; icon: typeof Paintbrush }>
 
   const showNotice = (title: string, message: string) => setNotice({ title, message })
+  const changeUpdateChannel = async (channel: UpdateChannel) => {
+    if (updateChannelBusy || (channel === updateChannel && updateChannelPreference === channel)) return
+    setUpdateChannelBusy(true)
+    try {
+      setNext(current => ({ ...current, updateChannel: channel }))
+      await onSelectUpdateChannel(channel)
+    } catch (error) {
+      showNotice('切换更新通道失败', localizeError(error))
+    } finally {
+      setUpdateChannelBusy(false)
+    }
+  }
   const manualCheckForUpdates = async () => {
     try {
-      const result = await onCheckForUpdates()
+      const result = await onCheckForUpdates(updateChannel)
       showNotice(
         '检查更新',
         result.updateAvailable
@@ -2617,7 +2712,7 @@ function SettingsDialog({
   const installUpdate = async () => {
     if (!updateCheck?.latestVersion) return
     try {
-      await onInstallUpdate(updateCheck.latestVersion)
+      await onInstallUpdate(updateCheck.latestVersion, updateCheck.channel ?? updateChannel)
       showNotice('更新已下载', '安装程序已经启动。')
     } catch (error) {
       showNotice('下载更新失败', localizeError(error))
@@ -2717,6 +2812,7 @@ function SettingsDialog({
       const terminalThemeColors = resolveTerminalThemeColors(next)
       await api.SaveSettings({
         ...next,
+        updateChannel: updateChannelPreference || next.updateChannel || '',
         terminalThemeColors,
         sensitiveCommandRules: sensitiveRules.split('\n').map(rule => rule.trim()).filter(Boolean)
       })
@@ -3523,6 +3619,24 @@ function SettingsDialog({
               {updateCheck?.updateAvailable ? updateCheck.latestVersion : '最新'}
             </span>
           </div>
+          <div className="setting-channel-row">
+            <div>
+              <small>更新通道</small>
+              <span>稳定版仅接收正式版本；Beta 版会同时接收测试版与更新的正式版。</span>
+            </div>
+            <div className="theme-picker update-channel-picker" role="group" aria-label="更新通道">
+              {(['stable', 'beta'] as const).map(channel => (
+                <button
+                  key={channel}
+                  type="button"
+                  disabled={updateChannelBusy || updateInstallBusy}
+                  className={updateChannel === channel ? 'selected' : ''}
+                  onClick={() => void changeUpdateChannel(channel)}>
+                  {UPDATE_CHANNEL_LABELS[channel]}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="setting-about-grid">
             <div>
               <small>当前版本</small>
@@ -3531,6 +3645,10 @@ function SettingsDialog({
             <div>
               <small>最新版本</small>
               <strong>{updateCheck?.latestVersion ?? '未找到客户端 Release'}</strong>
+            </div>
+            <div>
+              <small>当前通道</small>
+              <strong>{UPDATE_CHANNEL_LABELS[updateCheck?.channel ?? updateChannel]}</strong>
             </div>
             <div>
               <small>发布时间</small>
@@ -3546,12 +3664,12 @@ function SettingsDialog({
             </div>
           </div>
           <div className="setting-about-actions">
-            <button className="secondary" type="button" disabled={updateCheckBusy}
+            <button className="secondary" type="button" disabled={updateCheckBusy || updateChannelBusy}
               onClick={() => void manualCheckForUpdates()}>
               <RefreshCw size={14} />{updateCheckBusy ? '检查中…' : '检查更新'}
             </button>
             {updateCheck?.updateAvailable && updateCheck.canAutoUpdate && updateCheck.latestVersion && (
-              <button className="secondary" type="button" disabled={updateInstallBusy}
+              <button className="secondary" type="button" disabled={updateInstallBusy || updateChannelBusy}
                 onClick={() => void installUpdate()}>
                 <Download size={14} />{updateInstallBusy ? '下载中…' : '下载并安装'}
               </button>
